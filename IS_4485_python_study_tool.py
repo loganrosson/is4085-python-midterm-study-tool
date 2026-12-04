@@ -28,6 +28,17 @@ What it does
     change the real program.
   * EDIT & RE-RUN (inside Dev Mode): change the question's code ("what if I swap this
     operator?"), then step through your own version in a second window to compare.
+  * PREDICT FIRST (a checkbox in Dev Mode): each line is shown BEFORE its explanation,
+    so you guess what it will do, then click Reveal to check yourself.
+  * Dev Mode also shows the CALL STACK, the VALUES PASSED IN to every function call
+    (and where each one came from), the HISTORY of each variable, and a short note on
+    the tricky pieces of a line (/ always gives a float, and/or stop early, ...).
+  * After each answer: WHY YOUR ANSWER ISN'T RIGHT (not only why the right one is), why
+    the other wrong options are wrong, and the code retold step by step in words.
+  * CHEAT SHEETS (press F3): tables for the exam you picked, with every result computed
+    by Python as you look at it, plus a box to try an expression of your own.
+  * PRACTICE BY CONCEPT: drill one skill at a time. Every results screen shows your
+    score per skill and offers to drill the weak ones.
   * Colored code (like the practice exam) and a light / dark mode button
   * Playground: paste your own Python and step through it
 
@@ -54,12 +65,18 @@ import json
 import keyword
 import os
 import random
+import re
 import reprlib
 import sys
 import textwrap
 import time
 import tokenize
 import types
+import warnings
+
+# quiz code and console experiments are compiled while the tool runs; Python's style warnings about them
+# (like `x is 5`) would only clutter the terminal / PyCharm's Run window
+warnings.filterwarnings("ignore", category=SyntaxWarning)
 
 try:  # keep Windows terminals from crashing on symbols / emoji
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -3784,6 +3801,101 @@ def condition_info(src_line, frame, cls=None):
             "value": describe(val)[0], "truth": bool(val)}
 
 
+NOTE_SEP = "     <- "  # in a worked-out piece: the value, then a note in plain English
+_NOVAL = object()
+
+
+def split_note(val):
+    """(value, note) of a worked-out piece; the note is '' when there is none."""
+    value, _, note = val.partition(NOTE_SEP)
+    return value, note
+
+
+def truthy_word(x):
+    return "truthy" if x else "falsy"
+
+
+def _val(node, env, cls=None):
+    return eval_node(node, env, cls) if is_safe(_mangled(node, cls), env) else _NOVAL
+
+
+def explain_node(node, src, env, v, cls=None):
+    """A plain-English reason for how this piece of an expression got its value v ('' = nothing to add)."""
+    try:
+        def seg_of(n):
+            return ast.get_source_segment(src, n) or "?"
+
+        def isnum(x):
+            return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+        if isinstance(node, ast.BoolOp):
+            is_and = isinstance(node.op, ast.And)
+            word = "and" if is_and else "or"
+            bits = []
+            for idx, operand in enumerate(node.values):
+                ov = _val(operand, env, cls)
+                if ov is _NOVAL or not plain_truth(ov):
+                    return ""
+                r = describe(ov)[0]
+                if (not ov) if is_and else bool(ov):
+                    rest = " (the rest is never checked)" if idx < len(node.values) - 1 else ""
+                    bits.append(f"{seg_of(operand)} is {r} ({truthy_word(ov)}) -> `{word}` stops here "
+                                f"and RETURNS it{rest}")
+                    return "; ".join(bits)
+                bits.append(f"{seg_of(operand)} is {r} ({truthy_word(ov)}) -> keep looking")
+            bits.append(f"nothing decided early, so `{word}` RETURNS the last value")
+            return "; ".join(bits)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            ov = _val(node.operand, env, cls)
+            if ov is _NOVAL or not plain_truth(ov):
+                return ""
+            return (f"`not` flips truthiness: {seg_of(node.operand)} is {describe(ov)[0]} "
+                    f"({truthy_word(ov)}), so not gives {v}")
+        if isinstance(node, ast.Compare) and len(node.ops) > 1:
+            return "a chained comparison: every link must be True (a < b < c means a < b AND b < c)"
+        if isinstance(node, ast.BinOp):
+            left, right = _val(node.left, env, cls), _val(node.right, env, cls)
+            if left is _NOVAL or right is _NOVAL:
+                return ""
+            if isinstance(node.op, ast.Mod) and isnum(left) and isnum(right) and right != 0:
+                note = f"% gives the REMAINDER:  {left} = {right} x {left // right} + {v}"
+                return note + ("   (remainder 0: it divides evenly)" if v == 0 else "")
+            if isinstance(node.op, ast.FloorDiv) and isnum(left) and isnum(right) and right != 0:
+                return (f"// divides, then rounds DOWN (toward negative infinity):  "
+                        f"{left} / {right} = {left / right:g}  ->  {v}")
+            if isinstance(node.op, ast.Div) and isnum(left) and isnum(right):
+                return "/ ALWAYS gives a float" + (" (even int / int)" if isinstance(left, int)
+                                                   and isinstance(right, int) else "")
+            if isinstance(node.op, ast.Mult) and ((isinstance(left, str) and isinstance(right, int))
+                                                  or (isinstance(left, int) and isinstance(right, str))):
+                return "str * int REPEATS the text (no math is done)"
+            if isinstance(node.op, ast.Add) and isinstance(left, str) and isinstance(right, str):
+                return "str + str JOINS the text (no math, even if it looks like digits)"
+            return ""
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and node.func.id in ("int", "float", "str") and len(node.args) == 1 and not node.keywords:
+            a = _val(node.args[0], env, cls)
+            if a is _NOVAL or type(v).__name__ != node.func.id:
+                return ""
+            def a_an(name):
+                return ("an " if name[:1] in "aeiou" else "a ") + name
+
+            note = (f"{node.func.id}() converts {a_an(type(a).__name__)} ({describe(a)[0]}) "
+                    f"into {a_an(type(v).__name__)}")
+            if node.func.id == "int" and isinstance(a, float):
+                note += ": it CUTS OFF the decimals (no rounding)"
+            return note
+        if isinstance(node, ast.Subscript):
+            sl = node.slice
+            if hasattr(ast, "Index") and isinstance(sl, getattr(ast, "Index")):
+                sl = sl.value
+            if isinstance(sl, ast.Slice):
+                return "a slice includes the START index and stops just BEFORE the stop index"
+    except Exception:
+        return ""
+    return ""
+
+
 def _post_order(n):
     """Inner expressions first. f-strings and comprehensions are shown as one piece
     (their insides use variables that only exist while they run)."""
@@ -3862,11 +3974,16 @@ def expression_evals(src_line, frame=None, env=None, cls=None):
                 continue
             seen.add(seg)
             try:
-                val = describe(eval_node(node, env, cls))[0]
+                raw = eval_node(node, env, cls)
+                val = describe(raw)[0]
             except Exception as ex:
                 out.append((seg, f"{type(ex).__name__}: {ex}  <- this is where it fails", True))
                 return out
-            out.append((seg, val + _attr_note(node, env, cls), False))
+            note = _attr_note(node, env, cls)
+            if not note:
+                why = explain_node(node, s, env, raw, cls)
+                note = NOTE_SEP + why if why else ""
+            out.append((seg, val + note, False))
     return out[:10] or None
 
 
@@ -3885,7 +4002,7 @@ def _attr_note(node, env, cls=None):
     except Exception:
         return ""
     if ok and owner:
-        return (f"     <- not stored on this {type(base).__name__} object: Python found the "
+        return (f"{NOTE_SEP}not stored on this {type(base).__name__} object: Python found the "
                 f"class variable {owner}.{node.attr}")
     return ""
 
@@ -4036,7 +4153,7 @@ def console_eval(src, ns, input_fn=None):
         # (When the run failed, keep the flagged piece.)
         whole = src.strip()
         res["pieces"] = [p for p in res["pieces"]
-                         if not p[2] and (p[0] != whole or "<- not stored" in p[1])] or None
+                         if not p[2] and (p[0] != whole or NOTE_SEP in p[1])] or None
     return res
 
 
@@ -4046,7 +4163,10 @@ def console_report(res):
     if res["pieces"]:
         rows.append(("Worked out, inside first:", "head"))
         for seg, val, is_err in res["pieces"]:
+            val, why = split_note(val)
             rows.append((f"   {seg}  ->  {val}", "err" if is_err else "val"))
+            if why:
+                rows.append((f"         <- {why}", "dim"))
     if res["out"]:
         rows.append(("Printed:", "head"))
         for ln in res["out"].rstrip("\n").split("\n"):
@@ -4103,6 +4223,168 @@ def frame_label(frame):
     return code_obj.co_name, None, None
 
 
+def push_stack(parent, name):
+    """The call stack one level deeper. A stack is (depth, names); a very deep one (recursion)
+    keeps only its two outermost and three innermost names."""
+    depth, names = parent[0] + 1, parent[1]
+    if depth <= 6:
+        return depth, names + (name,)
+    return depth, names[:2] + (f"... {depth - 5} more ...",) + names[-2:] + (name,)
+
+
+def program_index(src):
+    """What call_args() needs to know about the program's text:
+    {"defs": {line a function starts on: its ast node}, "calls": [every call], "src": src}"""
+    info = {"defs": {}, "calls": [], "src": src}
+    try:
+        for n in ast.walk(ast.parse(src)):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                info["defs"][n.lineno] = n
+                for d in n.decorator_list:  # a decorated function "starts" on its first @ line
+                    info["defs"].setdefault(d.lineno, n)
+            elif isinstance(n, ast.Call):
+                info["calls"].append(n)
+    except (SyntaxError, ValueError, RecursionError):
+        pass
+    return info
+
+
+def _call_nodes(tree):
+    """Call nodes in the order Python finishes them (the arguments of a call before the call)."""
+    for child in ast.iter_child_nodes(tree):
+        yield from _call_nodes(child)
+    if isinstance(tree, ast.Call):
+        yield tree
+
+
+def call_args(callee, lines, counters, caller_fid, label, cls, role, info):
+    """Which value went into which parameter of a call, and where it came from.
+    -> {"func", "call": the call as written (or None), "rows": [{param, value, type, expr, kind,
+    same_as, mutable}]}.  The parameter Python fills in by itself (self / cls) is left out:
+    call_note() explains that one."""
+    caller = callee.f_back
+    if caller is None or caller.f_code.co_filename != "<quiz>":
+        return None
+    co = callee.f_code
+    name = co.co_name
+    posparams = list(co.co_varnames[:co.co_argcount])
+    params = list(co.co_varnames[:co.co_argcount + co.co_kwonlyargcount])
+    idx = len(params)
+    star = co.co_varnames[idx] if co.co_flags & 0x04 else None
+    idx += 1 if star else 0
+    kwstar = co.co_varnames[idx] if co.co_flags & 0x08 else None
+
+    def look(nm):
+        return caller.f_locals.get(nm, caller.f_globals.get(nm, _NOVAL))
+
+    def target(n):  # could this call be the one that started `callee`?
+        f = n.func
+        nm = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+        if nm == name:
+            return True
+        if name == "__init__" and cls and isinstance(f, ast.Name):  # Dog("Rex") runs Dog.__init__
+            k = look(nm)
+            return isinstance(k, type) and any(b.__name__ == cls for b in k.__mro__)
+        return False
+
+    ln = caller.f_lineno
+    text = lines[ln - 1].strip() if 0 < ln <= len(lines) else ""
+    if text.startswith("elif "):
+        text = text[2:]
+    if text.endswith(":"):
+        text += " pass"
+    try:
+        tree = ast.parse(text)
+        calls = [n for n in _call_nodes(tree) if target(n)]
+    except SyntaxError:  # a statement spread over several lines: look in the whole program
+        tree, text = None, info["src"]
+        calls = [n for n in info["calls"] if n.lineno <= ln <= (n.end_lineno or n.lineno) and target(n)]
+        calls.sort(key=lambda n: (n.end_lineno, n.end_col_offset))
+
+    def seg(node):
+        return " ".join((ast.get_source_segment(text, node) or "?").split())
+
+    seen = counters.setdefault(caller_fid, {})
+    k = seen.get(name, 0)
+    seen[name] = k + 1
+    call = calls[k % len(calls)] if calls else None
+
+    skip = 0  # the parameter Python fills in by itself
+    if cls and role != "staticmethod" and posparams:
+        by_hand = (call is not None and role is None and isinstance(call.func, ast.Attribute)
+                   and isinstance(call.func.value, ast.Name)
+                   and isinstance(look(call.func.value.id), type))  # Animal.__init__(self, name)
+        skip = 0 if by_hand else 1
+
+    passed, extra_pos, extra_kw, unsure = {}, [], [], call is None
+    if call is not None:
+        slots = posparams[skip:]
+        for i, a in enumerate(call.args):
+            if isinstance(a, ast.Starred):
+                unsure = True
+                break
+            if i < len(slots):
+                passed[slots[i]] = (seg(a), "positional argument", a)
+            else:
+                extra_pos.append(seg(a))
+        for kw in call.keywords:
+            if kw.arg is None:
+                unsure = True
+            elif kw.arg in params:
+                passed[kw.arg] = (seg(kw.value), f"keyword argument ({kw.arg}=...)", kw.value)
+            else:
+                extra_kw.append(f"{kw.arg}={seg(kw.value)}")
+    elif role == "setter" and tree is not None and len(posparams) > 1 and tree.body \
+            and isinstance(tree.body[0], ast.Assign):
+        value = tree.body[0].value  # obj.name = value  ->  the setter's second parameter
+        passed[posparams[1]] = (seg(value), "the value being assigned", value)
+
+    defaults = set()
+    d = info["defs"].get(co.co_firstlineno)
+    if d is not None and d.name == name:
+        a = d.args
+        pos = [x.arg for x in list(getattr(a, "posonlyargs", [])) + a.args]
+        defaults = set(pos[len(pos) - len(a.defaults):]) if a.defaults else set()
+        defaults |= {x.arg for x, dv in zip(a.kwonlyargs, a.kw_defaults) if dv is not None}
+
+    loc = callee.f_locals
+    rows = []
+    for p in params[skip:]:
+        val = loc.get(p)
+        if p in passed:
+            expr, kind, node = passed[p]
+        elif p in defaults and not unsure:
+            expr, kind, node = None, "default value (you didn't pass it)", None
+        else:
+            expr, kind, node = None, "argument", None
+        same = node.id if isinstance(node, ast.Name) and look(node.id) is val else None
+        text_, type_ = describe(val)
+        rows.append({"param": p, "value": text_, "type": type_, "expr": expr, "kind": kind, "same_as": same,
+                     "mutable": isinstance(val, (list, dict, set, bytearray)) or user_class(type(val))})
+    if star:
+        rows.append({"param": "*" + star, "value": describe(loc.get(star))[0], "type": "tuple",
+                     "expr": ", ".join(extra_pos) or None, "same_as": None, "mutable": False,
+                     "kind": "the extra positional arguments, packed into a tuple"})
+    if kwstar:
+        rows.append({"param": "**" + kwstar, "value": describe(loc.get(kwstar))[0], "type": "dict",
+                     "expr": ", ".join(extra_kw) or None, "same_as": None, "mutable": False,
+                     "kind": "the extra keyword arguments, packed into a dict"})
+    return {"func": label, "call": seg(call) if call is not None else None, "rows": rows}
+
+
+def callargs_lines(ca):
+    """Display rows [(text, tag)] for the 'Values passed in' part of a call step. Tags: code, dim."""
+    rows = []
+    for r in ca["rows"]:
+        where = f", from `{r['expr']}`" if r["expr"] and not r["kind"].startswith("default") else ""
+        rows.append((f"    {r['param']}  <-  {r['value']}", "code"))
+        rows.append((f"     {r['kind']}{where}   [{r['type']}]", "dim"))
+        if r["same_as"] and r["mutable"]:
+            rows.append((f"        the SAME object as `{r['same_as']}` - it is mutable, so changing it in here "
+                         f"changes `{r['same_as']}` out there too!", "note"))
+    return rows
+
+
 def quiz_depth(frame):
     n = 0
     while frame is not None:
@@ -4117,6 +4399,7 @@ def trace_run(src, inputs=(), live=True):
     note, standins = ensure_standins(src)
     lines = src.split("\n")
     events, buf, frame_ids, labels, counter = [], io.StringIO(), {}, {}, [0]
+    stacks, arg_counters, info = {}, {}, program_index(src)
     clock = {"deadline": 0.0, "freeze": 0.0, "cut": False}
     try:
         compiled = compile(src, "<quiz>", "exec")
@@ -4163,6 +4446,13 @@ def trace_run(src, inputs=(), live=True):
             counter[0] += 1
             frame_ids[id(frame)] = counter[0]
             labels[id(frame)] = frame_label(frame)
+            up = frame.f_back
+            while up is not None and id(up) not in stacks:
+                up = up.f_back
+            if code_obj.co_name == "<module>" or up is None:
+                stacks[id(frame)] = (1, ("main program",))
+            else:
+                stacks[id(frame)] = push_stack(stacks[id(up)], labels[id(frame)][0] + "()")
         if len(events) > STEP_LIMIT:
             if quiz_depth(frame) < RECURSION_DEPTH:
                 raise StopTrace(f"stopped after {STEP_LIMIT} steps (infinite loop?)")
@@ -4171,7 +4461,8 @@ def trace_run(src, inputs=(), live=True):
             clock["cut"] = True
             events.append({"kind": "cut", "line": frame.f_lineno, "func": labels.get(id(frame), ("?",))[0],
                            "fid": None, "module": False, "vars": {}, "gvars": None, "pos": buf.tell(),
-                           "extra": None, "cond": None, "evals": None, "live": None, "live_g": None})
+                           "extra": None, "cond": None, "evals": None, "live": None, "live_g": None,
+                           "stack": None, "callargs": None})
             return tracer
         if event == "line" and not 0 < frame.f_lineno <= len(lines):
             return tracer  # Python's invisible implicit "return None" (e.g. a comment-only program)
@@ -4185,8 +4476,19 @@ def trace_run(src, inputs=(), live=True):
               "fid": frame_ids.get(id(frame)), "module": is_module,
               "vars": snapshot(frame, is_module),
               "gvars": None if is_module else snapshot(frame, True),
-              "pos": buf.tell(), "extra": None, "cond": None, "evals": None}
+              "pos": buf.tell(), "extra": None, "cond": None, "evals": None,
+              "stack": stacks.get(id(frame), (1, ("main program",)))[1], "callargs": None}
         ev["live"], ev["live_g"] = frozen(frame, is_module)
+        if event == "call" and not is_module:
+            try:
+                ev["callargs"] = call_args(frame, lines, arg_counters, frame_ids.get(id(frame.f_back)),
+                                           label, cls, kind, info)
+            except Exception:
+                pass
+        elif event == "line":
+            arg_counters.pop(ev["fid"], None)  # a fresh run of a line: count its calls from zero
+        elif event == "return":
+            stacks.pop(id(frame), None)
         if event == "call" and code_obj.co_argcount:
             # which main-program names point at the very object this method was called on?
             first = frame.f_locals.get(code_obj.co_varnames[0])
@@ -4377,8 +4679,12 @@ def build_steps(events, output, error, src=None):
             out += ["(main program)  " + c for c in diff_vars(e["gvars"], after["gvars"])]
         return out
 
-    def mk(e, after, title, changes=None, out="", cond=None, evals=None, hint=None, note=None):
+    def mk(kind, e, after, title, changes=None, out="", cond=None, evals=None, hint=None, note=None):
+        # kind: call / line / enter (a line that first jumps into a function) / back (that line
+        #       finishing) / error / return / stop (a function ended by an error) / cut
         return {"line": e["line"], "func": e["func"], "title": title, "changes": changes or [],
+                "kind": kind, "fid": e["fid"], "stack": e.get("stack"),
+                "callargs": e.get("callargs") if kind == "call" else None,
                 "out": out, "vars": after["vars"],
                 "globals": None if e["module"] else (after.get("gvars") or module_vars),
                 "cond": cond, "evals": evals, "hint": hint, "note": note,
@@ -4396,7 +4702,7 @@ def build_steps(events, output, error, src=None):
                 continue
             args = ", ".join(f"{k}={v[0]}" for k, v in e["vars"].items())
             what = "method" if e.get("cls") else "function"
-            steps.append(mk(e, e, f"Calling {BOLD(e['func'] + '(' + args + ')')} - jumping INTO the {what} "
+            steps.append(mk("call", e, e, f"Calling {BOLD(e['func'] + '(' + args + ')')} - jumping INTO the {what} "
                                   + DIM("(the arrow sits on its def line)"), note=call_note(e)))
 
         elif kind == "line":
@@ -4406,17 +4712,17 @@ def build_steps(events, output, error, src=None):
             end = events[j]["pos"] if j is not None else out_end
             deeper = i + 1 < len(events) and events[i + 1]["fid"] != e["fid"]
             if deeper:
-                steps.append(mk(e, e, call_title(e, events[i + 1], source(e["line"])),
+                steps.append(mk("enter", e, e, call_title(e, events[i + 1], source(e["line"])),
                                 cond=e["cond"], evals=e["evals"]))
                 if j is not None:
                     start = events[j - 1]["pos"]
-                    pending[j] = mk(e, after, f"Back in {where(e)}: line {e['line']} finishes"
+                    pending[j] = mk("back", e, after, f"Back in {where(e)}: line {e['line']} finishes"
                                               + block_verdict(src_lines, e["line"], after),
                                     changes=changes_of(e, after), out=output[start:end])
             else:
                 title = (f"Running line {e['line']} ..." if after["kind"] == "exception"
                          else f"Ran line {e['line']}" + define_note(source(e["line"])))
-                steps.append(mk(e, after, title, changes=changes_of(e, after),
+                steps.append(mk("line", e, after, title, changes=changes_of(e, after),
                                 out=output[e["pos"]:end], cond=e["cond"], evals=e["evals"]))
 
         elif kind == "exception":
@@ -4426,19 +4732,19 @@ def build_steps(events, output, error, src=None):
             last_exc = (e["extra"], i)
             exc_frames.add(e["fid"])
             if not dup:
-                steps.append(mk(e, e, RED(f"Line {e['line']} raised an error -> {e['extra']}"),
+                steps.append(mk("error", e, e, RED(f"Line {e['line']} raised an error -> {e['extra']}"),
                                 hint=hint_for(e["extra"])))
 
         elif kind == "return" and not e["module"]:
-            note = None
+            note, kind = None, "return"
             if e["fid"] in exc_frames:
-                title = RED(f"{e['func']}() stops because of the error")
+                kind, title = "stop", RED(f"{e['func']}() stops because of the error")
             else:
                 title = f"{e['func']}() is done and RETURNS {BOLD(e['extra'])}"
                 if e["func"].endswith(".__init__"):
                     note = ("__init__ always returns None. What the line that created the object gets "
                             "back is the object itself, now with its attributes filled in.")
-            steps.append(mk(e, e, title, note=note))
+            steps.append(mk(kind, e, e, title, note=note))
 
         elif kind == "cut":
             ending = (RED(f"In the end the program stops with an error -> {error}") if error
@@ -4448,6 +4754,7 @@ def build_steps(events, output, error, src=None):
                                    f"{STEP_LIMIT} steps.)  {ending}",
                           "out": output[e["pos"]:], "cond": None, "evals": None,
                           "hint": hint_for(error), "note": None, "cut": True,
+                          "kind": "cut", "fid": None, "stack": None, "callargs": None,
                           "state": (None, None), "state0": (None, None)})
     return steps
 
@@ -4475,8 +4782,15 @@ def print_step(src, steps, k):
     print("\n" + BOLD(BLUE(f"=== Step {k + 1} of {len(steps)} ===")) + place)
     show_code(src, s["line"])
     print("\n" + BOLD(">> ") + s["title"])
+    if s.get("stack") and len(s["stack"]) > 1:
+        print("   " + DIM("Call stack:   " + "   ->   ".join(s["stack"])))
     if s.get("note"):
         print("   " + DIM("Note: " + s["note"]))
+    ca = s.get("callargs")
+    if ca and ca["rows"]:
+        print("   Values passed in" + (f"   by the call  {ca['call']}" if ca["call"] else ""))
+        for text, tag in callargs_lines(ca):
+            print("  " + (text if tag == "code" else DIM(text)))
     c = s["cond"]
     if c:
         print(f"   Condition: {BOLD(c['expr'])}")
@@ -4492,7 +4806,10 @@ def print_step(src, steps, k):
     if s.get("evals"):
         print("   Worked out (inside first, using the values from before this line):")
         for seg, val, is_err in s["evals"]:
+            val, why = split_note(val)
             print(f"      {seg}  ->  {RED(val) if is_err else val}")
+            if why:
+                print("            " + DIM("<- " + why))
     if s["changes"]:
         print("   Changed:")
         for ch in s["changes"]:
@@ -4615,14 +4932,24 @@ def walk_through(src, inputs, intro=None):
               (" (it's all comments)." if not error else "."))
     else:
         print(DIM("\nControls: [Enter] next step   b = back   a = show all remaining\n"
-                  "          t = TRY your own Python at this step   e = edit the code & re-run   q = stop"))
-        k = 0
+                  "          t = TRY your own Python at this step   e = edit the code & re-run   q = stop\n"
+                  "          p = PREDICT FIRST on/off: see each line and guess, before the tool says what it does"))
+        k, predict = 0, False
         while k < len(steps):
+            if predict and steps[k]["kind"] in PREDICT_KINDS:
+                print_predict(src, steps, k)
+                if ask(DIM("\n[Enter] reveal what the line did   p = predict-first off > ")).strip().lower() == "p":
+                    predict = False
             print_step(src, steps, k)
-            cmd = ask(DIM("\n[Enter]/b/a/t/e/q > ")).strip().lower()
+            cmd = ask(DIM("\n[Enter]/b/a/t/e/p/q > ")).strip().lower()
             if cmd == "q":
                 break
-            if cmd == "b":
+            if cmd == "p":
+                predict = not predict
+                print(BOLD("Predict-first is ON: ") + "from now on you see each line BEFORE its explanation."
+                      if predict else "Predict-first is off.")
+                k += 1
+            elif cmd == "b":
                 k = max(0, k - 1)
             elif cmd == "a":
                 for j in range(k + 1, len(steps)):
@@ -4669,6 +4996,1435 @@ def dev_question(q):
             inputs = list(q["inputs"])
             continue
         break
+
+
+# ===========================================================================
+# Learning aids: why a wrong answer is wrong, the run told in words, the skills each
+# question practices, and the cheat sheets
+# ===========================================================================
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def plain(s):
+    """Text without terminal color codes."""
+    return ANSI_RE.sub("", s)
+
+
+def _norm(x):
+    return re.sub(r"\s+", " ", str(x).strip().strip("'\"")).lower()
+
+
+def bare(val):
+    """A worked-out value without the plain-English note that may follow it."""
+    return val.split(NOTE_SEP)[0]
+
+
+def narrate(src, steps, limit=40):
+    """The run of a program as plain-English sentences (one per meaningful step)."""
+    lines = src.split("\n")
+    out = []
+    for s in steps:
+        ln = s["line"]
+        code_line = lines[ln - 1].strip() if 0 < ln <= len(lines) else ""
+        title = plain(s["title"])
+        kind = s.get("kind")
+        if kind == "call":
+            ca = s.get("callargs")
+            if ca and ca["rows"]:
+                bits = [f"{r['param']} = {r['value']}" + (" (default)" if r["kind"].startswith("default") else "")
+                        for r in ca["rows"]]
+                out.append(f"Python jumps into {s['func']}() - inside it the parameters are: " + ", ".join(bits))
+            else:
+                out.append(f"Python jumps into {s['func']}()")
+        elif kind == "enter":
+            continue  # the line is told once, when it finishes ("Back on line ...")
+        elif kind == "back":
+            ch = "; ".join(plain(c) for c in s["changes"])
+            tail = f" -> {ch}" if ch else ""
+            if s["out"]:
+                tail += f" -> prints {s['out'].rstrip(chr(10))!r}"
+            out.append(f"Back on line {ln}{tail}")
+        elif kind == "return":
+            out.append(f"{s['func']}() finishes and hands back {title.split('RETURNS ', 1)[-1]}")
+        elif kind in ("error", "stop", "cut"):
+            out.append(title)
+        else:
+            parts = [f"Line {ln}  {code_line}"]
+            c = s["cond"]
+            if c:
+                parts.append(f"the condition is {c['value']} -> the indented block "
+                             + ("RUNS" if c["truth"] else "is SKIPPED"))
+            if s["changes"]:
+                parts.append("; ".join(plain(x) for x in s["changes"]))
+            if s["out"]:
+                parts.append(f"prints {s['out'].rstrip(chr(10))!r}")
+            out.append("  ->  ".join(parts))
+    if len(out) > limit:
+        keep = limit - 8
+        out = out[:keep] + [f"... {len(out) - keep - 7} more steps (Dev Mode shows every one) ..."] + out[-7:]
+    return out
+
+
+def diagnose(q, choice, steps, output, error):
+    """Why is `choice` NOT the answer? Uses hand-written notes first, then the real run of the code."""
+    if choice in q["answer"]:
+        return "This is the right answer."
+    trap = TRAPS.get((q["source"], q["num"]), {}).get(choice)
+    if trap:
+        return trap
+    if q["demo"] or not q["code"]:
+        return ""
+    actual = output.rstrip("\n")
+    last = actual.split("\n")[-1] if actual else ""
+    answers = [_norm(a) for a in q["answer"]]
+    err_kind = error.split(":")[0].lower() if error else ""
+    is_output_q = _norm(actual) in answers or _norm(last) in answers
+    is_error_q = bool(error) and any(err_kind and err_kind in a for a in answers)
+    if not (is_output_q or is_error_q):
+        return ""
+    shown = last if (_norm(last) in answers and _norm(actual) not in answers) else actual
+    # for a message: output of several lines reads better as  A / B / C  than as 'A\nB\nC'
+    real = repr(shown) if "\n" not in shown else "  /  ".join(shown.split("\n")) + "   (each on its own line)"
+    cn = _norm(choice)
+    claims_error = any(w in cn for w in ("error", "exception", "crash"))
+    if claims_error and not error:
+        return (f"The code does NOT crash. It runs to the end and prints {real}." if shown
+                else "The code does NOT crash; it simply prints nothing.")
+    if error and not claims_error:
+        return f"That output never appears: the program crashes with {error} before it can finish."
+    if error and claims_error:
+        if err_kind and err_kind in cn:
+            return (f"The kind of error is right, but the rest is not. Before it crashes the program "
+                    f"prints {actual!r}." if actual else "The kind of error is right, but the rest is not.")
+        return f"It does crash, but with {error}, not that."
+    if cn in ("nothing", "none is printed", "does nothing") and actual:
+        return f"The code does print something: {real}."
+    if re.search(r"\bprint\s*\(", choice) and "print(" not in actual:
+        return "That is source code, not output. print() shows the VALUE, never the text of its own call."
+    stripped = choice.strip()
+    if len(stripped) > 1 and stripped[0] in "'\"" and stripped[-1] == stripped[0] \
+            and _norm(stripped[1:-1]) == _norm(shown):
+        return "Quotes only mark where a string starts and ends. print() never shows them."
+    if re.search(r"\{\w+\}", choice):
+        return ("Text inside { } is only a placeholder. The f in front of the string fills it with the variable's "
+                "value, so the braces never appear in the output.")
+    if cn.replace(" ", "") == _norm(shown).replace(" ", ""):
+        return f"Same characters but not the exact output. Python printed {shown!r} - spaces and line breaks (\\n) count."
+    try:
+        if float(cn) == float(_norm(shown)):
+            return f"Same number, different form. Python printed {shown!r}: the TYPE decides the format (an int never shows .0)."
+    except ValueError:
+        pass
+    final = {}
+    for s in steps:
+        for name, (r, tp) in s["vars"].items():
+            final[(s.get("fid"), name)] = r
+    for s in steps:
+        for name, (r, tp) in s["vars"].items():
+            if _norm(r) == cn and len(cn) > 0:
+                later = final.get((s.get("fid"), name))
+                msg = f"`{name}` really is {r} after line {s['line']}"
+                if later is not None and later != r:
+                    msg += f", but it changes to {later} later"
+                return msg + f". That's an in-between value, not what the program finally prints: {real}."
+        for ev in (s.get("evals") or []):
+            seg, val = ev[0], bare(ev[1])
+            if _norm(val) == cn:
+                return (f"That is what `{seg}` works out to on line {s['line']} - only one piece of the "
+                        f"calculation. The final output is {real}.")
+    if re.fullmatch(r"-?\d+(\.\d+)?", cn) and not re.fullmatch(r"-?\d+(\.\d+)?", _norm(shown)):
+        for s in steps:
+            for name, (r, tp) in s["vars"].items():
+                if tp == "str" and re.fullmatch(r"'-?\d+(\.\d+)?'", r):
+                    return (f"`{name}` is the TEXT {r} (a str), not a number, so the program never does arithmetic "
+                            f"with it. That is why a number like {choice} isn't produced.")
+    return f"No line of this program produces that output. What it really prints is {real}."
+
+
+# --- hand-written "why NOT this option" notes for the questions people most often get tricked on -----------
+TRAPS = {
+    ("Exam 1", 7): {
+        "7": "input() hands back TEXT and nothing converts it. print just shows the text as typed: 7.5. (int('7.5') would crash anyway.)",
+        "float": "float is a TYPE name. print(number) prints the VALUE stored in number, not its type (type(number) would say str).",
+        "number": "number is the VARIABLE'S NAME. print(number) with no quotes prints what is stored in it.",
+        "Error": "No error: input() always works and returns a str, and printing a str is fine.",
+        "0": "Nothing in the program produces 0. The user typed 7.5 and that text is printed back."},
+    ("Exam 1", 8): {
+        "16": "That is (5 + 3) * 2. Multiplication happens BEFORE addition: 3 * 2 = 6 first, then 5 + 6.",
+        "13": "That would need 5 + 8. The 3 is multiplied by 2 first (6), then added to 5.",
+        "8": "That is just 5 + 3. The * 2 still applies to the 3 before the addition.",
+        "10": "That is 5 * 2. Only the 3 is multiplied by 2 - then 5 is added."},
+    ("Exam 1", 11): {
+        "Non-zero": "`if value:` asks whether the number is TRUTHY. 0 is falsy (like False, '', [], None), so the else runs.",
+        "Always prints Non-zero": "Only non-zero numbers are truthy. 0 is falsy, so this input reaches the else branch.",
+        "Error due to int conversion": "int('0') is perfectly valid. Only text that is not a whole number (like 'abc' or '7.5') fails.",
+        "None": "One of the two print calls always runs, so something is printed.",
+        "Prints value": "The program prints the words Zero or Non-zero, never the number itself."},
+    ("Exam 1", 13): {
+        "Enabled": "'false'.lower() is 'false', which is NOT equal to 'true', so the else runs.",
+        "Error": "No error: .lower() works on any str and == compares two strings safely.",
+        "Case-sensitive error": "Python doesn't raise an error for different capitalization. It just compares text, and .lower() makes it case-insensitive.",
+        "Always prints Enabled": "Enabled only prints when the (lowercased) input equals 'true'.",
+        "Input ignored": "The input IS used: it is lowercased and compared."},
+    ("Exam 1", 14): {
+        'Prints "Positive number" for all inputs': "If x < 0 the `pass` branch runs, and pass does nothing, so negative numbers print nothing.",
+        'Always prints "Positive number"': "-5 < 0 is True, so the if branch (pass) runs and the else is skipped.",
+        "Only prints on 0": "The else runs for every x that is NOT below 0: 0 and all positives.",
+        "Skips the else block": "The else block is only skipped when x < 0 (the pass branch ran).",
+        "Always prints an error": "pass is valid Python: it just does nothing."},
+    ("Exam 1", 15): {
+        "Error due to float": "float('-1.5') is valid: float() understands the minus sign and the decimal point.",
+        "Non-negative": "-1.5 >= 0 is False, so the else branch (Negative) runs.",
+        "0": "The program prints words, never the number.",
+        "Syntax Error": "The code is valid. A SyntaxError would show before ANY line runs."},
+    ("Exam 1", 17): {
+        "a b c": "break leaves the loop the moment l == 'b', BEFORE print(l) runs for 'b'.",
+        "a b": "When l is 'b' the if is True and break happens first, so 'b' is never printed.",
+        "b": "'b' triggers the break, so it never reaches print."},
+    ("Exam 1", 19): {
+        "1 3": "n % 2 == 0 keeps EVEN numbers (remainder 0). 1 and 3 are odd (remainder 1).",
+        "2": "4 is also even: 4 % 2 is 0, so it prints too.",
+        "1 2 3 4": "The if filters: only numbers with n % 2 == 0 are printed.",
+        "0": "The remainder is tested, not printed - the numbers 2 and 4 are what get printed."},
+    ("Exam 1", 22): {
+        "Student: Bob | Score: 95.68": "%06.2f means TOTAL width 6, padded with zeros: 095.68 (95.68 is only 5 characters).",
+        "Student: Bob | Score: 00095.68": "Width 6 means 6 characters in total (095.68), not 8.",
+        "Student: Bob | Score: 095.86": "Digits are rounded, never swapped: 95.678 rounds to 95.68.",
+        "Student: Bob | Score: 95.678": ".2 asks for exactly TWO decimals, so 95.678 becomes 95.68.",
+        "Student: Bob | Score: 095.6": ".2 means two decimal places, so it shows 95.68 and not 95.6."},
+    ("Exam 1", 24): {
+        "60": "That is 4 x 3 x 5. b keeps ITS default (2); 3 is c's default, which c=5 replaces.",
+        "24": "That is 4 x 2 x 3: it ignores the keyword argument c=5, which replaces c's default of 3.",
+        "30": "No arrangement of a=4, b=2 (default), c=5 gives 30.",
+        "12": "That would use c's default (3) and ignore c=5."},
+    ("Exam 1", 25): {
+        "5": "args[0] is the FIRST item (5). args[1] is the second item, 10.",
+        "15": "That is args[2], the third item.",
+        "(5, 10)": "args[1] picks ONE item out of the tuple, not a slice of it.",
+        "(10,)": "args[1] is the single value 10, not a one-item tuple."},
+    ("Exam 2", 1): {
+        "5 3 x+y=8": "x = y = x + y sets BOTH names to 5 (the right side is worked out once), so y is no longer 3.",
+        "2 5 x+y=7": "x is reassigned too - x = y = ... gives the same value to both names.",
+        "3 3 x+y=6": "The value stored is x + y evaluated ONCE with the OLD values: 2 + 3 = 5, not 3.",
+        "2 3 x+y=5": "Those are the starting values. The line x = y = x + y runs BEFORE the print.",
+        "Error": "x, y = 2, 3 and the chained assignment are valid; f\"{x+y=}\" is the legal 'debug' f-string."},
+    ("Exam 2", 3): {
+        "16": "That needs int(val) * 2. Here val is the TEXT '8', and text * 2 REPEATS it: '88'.",
+        "64": "Nothing squares or multiplies 8 by itself here. val is text and * 2 repeats it.",
+        "Error": "str * int is allowed in Python - it repeats the string.",
+        '"16"': "That would be the number 16 in quotes. The text '8' repeated twice is 88.",
+        "None": "print shows the value of val*2, which exists (88)."},
+    ("Exam 2", 5): {
+        "13.0": "int(n) turns 12.0 into the int 12 first. int + 1 is an int: 13, with no .0.",
+        "12": "The + 1 is applied after int(n): 12 + 1 = 13.",
+        "Error": "float('12.0') works, then int(12.0) works. (int('12.0') on the TEXT would fail - that is why float comes first.)",
+        "121": "int(n) + 1 adds numbers (12 + 1). Joining text would need str() and +.",
+        "12.1": "+ adds 1 (making 13); it doesn't put a '1' after a decimal point."},
+    ("Exam 2", 7): {
+        "Both/None": "The elif is only checked when the if condition is False. Here it was True, so the elif never ran.",
+        "True": "The code prints the TEXT 'One'; it never prints the result of the condition.",
+        "False": "The code prints text, not the condition's value. The condition was True, so 'One' printed.",
+        "None": "Something is printed: the if branch ran.",
+        "Error": "Using numbers with and/or/not is valid Python (0 is falsy, 5 is truthy)."},
+    ("Exam 2", 8): {
+        "Miss": "n < 10 is False, but the second part is True: 90 >= 10 and 90 % 5 == 0 (remainder 0). False OR True is True.",
+        "90": "The program prints the text 'Hit' or 'Miss', never n.",
+        "Nothing": "Either the if or the else prints, so something is always printed.",
+        "0": "90 % 5 IS 0, but that is compared inside the condition and never printed."},
+    ("Exam 2", 10): {
+        "B": "Once `if x >= 12` is True its branch runs and the elif is skipped. Only ONE branch of an if/elif chain runs.",
+        "A B": "Only one branch of if/elif runs. After A prints, the elif x > 10 is skipped.",
+        "C": "The else belongs to the OUTER if (x > 0), which was True, so it is skipped.",
+        "Nothing": "x >= 12 is True (12 is equal to 12), so 'A' prints."},
+    ("Exam 2", 11): {
+        "T": "flag is True, so `if flag:` runs `pass`. The else (the only place 'T' could print) never runs.",
+        "True": "Nothing prints the value of flag; the only possible print is the string 'T'.",
+        "False": "Nothing prints False. The code only has print('T') in a branch that is skipped."},
+    ("Exam 2", 12): {
+        "Has": "x != None is False, but `not x` is True (None is falsy). With `or`, ONE true side is enough.",
+        "Nothing": "The condition is True, so print('Empty') runs.",
+        "Error": "Comparing None with != and using not on None are both valid.",
+        "False": "The code prints text, not the condition. The condition is True, so 'Empty' prints.",
+        "None": "The print shows the string 'Empty', not the value of x."},
+    ("Exam 2", 13): {
+        "[1, 2, 3]": "b holds two references to the SAME list a. b[0][1] = 9 changes that shared list.",
+        "[9, 2, 3]": "b[0][1] changes index 1 (the 2), not index 0.",
+        "[[1,9,3]]": "print(b[1]) prints the inner list itself, not a list wrapped inside another list.",
+        "Error": "Indexing a list inside a list (b[0][1]) is valid.",
+        "None": "b[1] is the list a, which exists."},
+    ("Exam 2", 14): {
+        "[10, 20, 30, 10]": "nums[1] is reassigned FIRST (30 - 20 = 10), so the list is [10, 10, 30] before the append of 10.",
+        "[10, 20, 30]": "The list is changed by the assignment and by append, so it isn't the original.",
+        "[10, 30, 30, 30]": "nums[1] becomes 30 - 20 = 10, not 30; the appended value is also 10.",
+        "[10, -10, 30, -10]": "nums[2] - nums[1] is 30 - 20 = +10, not negative.",
+        "Error": "All indexes used exist, so nothing crashes."},
+    ("Exam 2", 24): {
+        "Hi!\nHi!": "text = text + '!' makes a NEW string and rebinds only the LOCAL name text. msg outside still points to 'Hi'.",
+        "Hi\nHi!": "The prints happen in this order: shout() prints 'Hi!' first, then the main program prints msg ('Hi').",
+        "!Hi\nHi": "The '!' is added to the END (text + '!'), not the front.",
+        "Error": "Reassigning a parameter inside a function is allowed.",
+        "None": "shout() prints the text; it returns None but the program prints msg, not the result."},
+    ("Exam 2", 25): {
+        "Hello\nFalse": "hello() has no return statement, so x is None. None == None is True.",
+        "False": "x is None (hello() returns nothing), and None == None is True. Also 'Hello' prints first.",
+        "True": "That is only the second line. hello() prints Hello first.",
+        "Error": "Comparing None with == is valid.",
+        "Nothing": "hello() prints Hello and then the comparison prints True."},
+    ("Exam 2", 32): {
+        "bcxyz": "[1:5] stops BEFORE index 5, so it has 4 characters: indexes 1, 2, 3, 4 -> b c x y.",
+        "cxyz": "Slicing starts AT index 1 (b), not index 2.",
+        "ABCX": ".lower() makes everything lowercase first, so no capitals remain.",
+        "bcdx": "The letters come from 'abcxyz': indexes 1-4 are b, c, x, y.",
+        "Error": "Chaining a method and a slice (txt.lower()[1:5]) is valid."},
+    ("Bonus", 2): {
+        "3 2 -3": "// FLOORS (rounds DOWN toward negative infinity): -17 / 5 = -3.4 -> -4, not -3.",
+        "3.4 2 -3.4": "// always gives a whole-number floor, not the decimal result of /.",
+        "4 2 -4": "17 // 5 is 3 (3.4 rounded DOWN), not 4.",
+        "3 2 3": "-a // 5 means (-17) // 5, which is negative.",
+        "3 3 -4": "17 % 5 is the remainder: 17 = 5 x 3 + 2, so 2, not 3."},
+    ("Bonus", 3): {
+        "6": "int('3.5') on the TEXT fails: int() can't read text with a decimal point (float first would work).",
+        "7": "int(float('3.5')) is 3, and int('3.5') crashes before any addition happens.",
+        "6.5": "int() would never give 3.5 - and the second int(s) crashes anyway.",
+        "3 3": "print shows ONE value (the sum), and the second int(s) crashes first.",
+        "3.53.5": "Both parts are wrapped in int(), so no text joining happens - and int(s) crashes."},
+    ("Bonus", 4): {
+        "True False False": "and/or return one of the actual VALUES, not just True/False: `0 or 'hi'` -> 'hi'.",
+        "hi hi 0": "`a and b` with a = 0 stops at the first falsy value and RETURNS it: 0, not 'hi'.",
+        "0 0 hi": "`a or b` returns the first TRUTHY value: 'hi' (0 is falsy).",
+        "True 0 False": "or/and return values, not booleans, so the first result is 'hi'.",
+        "hi False 0": "`0 and 'hi'` returns the falsy value itself (0), not the boolean False."},
+    ("Bonus", 5): {
+        "True True True": "10 > x > 6 means 10 > x AND x > 6. With x = 5, 5 > 6 is False.",
+        "True False False": "x == 5 == 5.0 is True: 5 equals 5.0 (an int and a float can be equal).",
+        "False False True": "1 < x < 10 means 1 < 5 AND 5 < 10: True.",
+        "True True False": "10 > x > 6 is False and x == 5 == 5.0 is True - the last two are swapped.",
+        "Error": "Chained comparisons like 1 < x < 10 are valid Python."},
+    ("Bonus", 9): {
+        "[1, 2, 3] [1, 2, 3] abc": "list.sort() sorts IN PLACE and returns None, so result is None. sorted('cab') returns a LIST of letters.",
+        "[1, 2, 3] [3, 1, 2] ['a', 'b', 'c']": "result is None (sort() returns nothing) and nums IS changed to [1, 2, 3].",
+        "None [3, 1, 2] abc": "nums.sort() changes nums in place, so it is [1, 2, 3] when printed.",
+        "None [1, 2, 3] abc": "sorted('cab') gives a LIST ['a', 'b', 'c'], not the string abc.",
+        "Error": "sort(), sorted() and printing a list are all valid."},
+    ("Bonus", 11): {
+        "5 15": "When i == 3, `continue` skips total += i, so 3 is never added: 1+2+4+5 = 12.",
+        "4 12": "The loop ends when i reaches 5 (the last i += 1 makes it 5).",
+        "5 10": "The sum is 1 + 2 + 4 + 5 = 12 (only 3 is skipped).",
+        "3 3": "continue skips only the rest of that one pass; the loop keeps going.",
+        "Infinite loop": "i += 1 runs BEFORE the continue, so i always moves forward and the loop ends."},
+    ("Bonus", 13): {
+        "10 10 None": "dict.get(key, default) returns the STORED value for a key that exists, even if it is 0. The default is only for missing keys.",
+        "0 10 Error": "get() never raises an error for a missing key; it returns the default (or None).",
+        "0 None None": "stock.get('kiwi', 10) returns the default you gave (10), not None.",
+        "None 10 None": "'pear' exists with value 0, so get returns 0, not None.",
+        "KeyError": "get() is the safe way to look up a key: it never raises KeyError."},
+    ("Bonus", 15): {
+        "20 20": "x = 20 inside change() creates a NEW LOCAL x. The global x is still 10.",
+        "10 10": "y = change() receives the returned local x, which is 20.",
+        "20 10": "The values are swapped: the global x stays 10 and y gets 20.",
+        "Error": "Assigning to a name inside a function is allowed (it just makes a local variable).",
+        "None 20": "The global x is 10, not None."},
+    ("Bonus", 16): {
+        "[2]": "The default list is created ONCE when def runs, so add(1) and add(2) share the SAME list, which holds [1, 2].",
+        "[1]": "add(2) appends to the same shared list that already contains 1.",
+        "[[1], 2]": "append(item) adds the number itself; it doesn't wrap earlier items in a list.",
+        "Error": "A list default is legal - just risky.",
+        "None": "add() returns bucket, so print shows the list."},
+    ("Bonus", 17): {
+        "8\n8": "double() prints 8 but returns nothing, so result is None (not 8).",
+        "8": "There are TWO prints: one inside double() and one for result (None).",
+        "None": "double() prints 8 first, then print(result) shows None.",
+        "4\nNone": "double() prints n * 2 = 8, not n.",
+        "Error": "A function with no return is fine; it returns None."},
+    ("Bonus", 20): {
+        "bat": "Strings are IMMUTABLE: s[0] = 'b' raises TypeError, so print never runs.",
+        "cat": "The program crashes at s[0] = 'b' before print runs.",
+        "b": "Assigning to a character of a string isn't allowed (TypeError).",
+        "bcat": "Strings can't be changed in place at all - it crashes.",
+        "Nothing": "It does something: it crashes with a TypeError."},
+    ("Bonus", 24): {
+        "Yes: ": "Pressing Enter gives '' (an EMPTY string), which is falsy, so the else runs.",
+        "Empty: NoneType": "input() returns an empty STRING '', never None, so the type is str.",
+        "Empty: bool": "The value is '' (a str). Being falsy doesn't change its type.",
+        "Yes: None": "input() never returns None, and an empty string is falsy so the if fails.",
+        "Error": "Empty input is fine: input() returns ''."},
+}
+
+
+# --- predict-first: look at a line and guess, before the tool says what it does ---------------
+PREDICT_KINDS = ("line", "enter")  # the steps where a line of the program is about to run
+PREDICT_ASK = ("Your turn! Before you reveal it, think:",
+               "  1. Which variables does this line use, and what are their values right now?",
+               "  2. What will change, or what will print?",
+               "  3. If it is an if / while: will the condition be True or False?")
+
+
+def vars_before(steps, k):
+    """The variables of step k's function as they were BEFORE the step ran."""
+    fid = steps[k].get("fid")
+    for j in range(k - 1, -1, -1):
+        if steps[j].get("fid") == fid:
+            return steps[j]["vars"]
+    return {}
+
+
+def globals_before(steps, k):
+    """The main program's variables before step k ran (None when step k IS in the main program)."""
+    if steps[k].get("globals") is None or k == 0:
+        return None
+    prev = steps[k - 1]
+    return prev["globals"] if prev.get("globals") is not None else prev["vars"]
+
+
+def print_predict(src, steps, k):
+    """The terminal's predict-first view of a step: the line, and the variables from before it."""
+    s = steps[k]
+    place = "" if s["func"] == "<module>" else MAGENTA(f"   [inside {s['func']}()]")
+    print("\n" + BOLD(BLUE(f"=== Step {k + 1} of {len(steps)} ===")) + place)
+    show_code(src, s["line"])
+    print("\n" + BOLD(CYAN(f">> PREDICT - what will line {s['line']} do?")))
+    for line in PREDICT_ASK:
+        print("   " + line)
+    print()
+    print_vars(vars_before(steps, k), "Variables BEFORE this line:" if s["func"] == "<module>"
+               else f"Local variables in {s['func']}() BEFORE this line:")
+    before = globals_before(steps, k)
+    if before is not None:
+        print_vars(before, "Global (main program) variables:")
+
+
+# --- concept tags: which skills does a question practice? ------------------------------------
+# Each exam has its OWN list of skills, so "practice by concept" never crosses over either.
+MIDTERM_CONCEPTS = {
+    "types": "Types: int / float / str",
+    "logic": "Logic: and / or / not / truthiness",
+    "mod": "% and // (remainder, division)",
+    "fmt": "Printing & formatting",
+    "strings": "Strings: slicing & methods",
+    "lists": "Lists & dictionaries",
+    "flow": "if / loops / break / continue",
+    "funcs": "Functions & scope",
+    "imports": "Imports & modules",
+}
+MIDTERM_SHORT = {"types": "Types (int / float / str)", "logic": "Logic (and / or / not)", "mod": "% and // math",
+                 "fmt": "Printing & formatting", "strings": "Strings", "lists": "Lists & dicts",
+                 "flow": "if / loops", "funcs": "Functions & scope", "imports": "Imports"}
+MIDTERM_TAB = {"types": "types", "logic": "logic", "mod": "ops", "fmt": "fmt", "strings": "seq", "lists": "seq"}
+
+FINAL_CONCEPTS = {
+    "classes": "Classes & objects: __init__, self, attributes, class variables",
+    "inherit": "Inheritance: overriding, super(), isinstance",
+    "special": "Properties, private names, class/static methods, __str__ / __eq__",
+    "errors": "Exceptions & files: try / except / finally / raise",
+    "structs": "Data structures: stack, queue, linked list, dict",
+    "recursion": "Recursion & the call stack",
+    "algos": "Searching & sorting: binary search, bubble sort, greedy",
+    "security": "Hashing & encryption",
+}
+FINAL_SHORT = {"classes": "Classes & objects", "inherit": "Inheritance & super()",
+               "special": "Properties & special methods", "errors": "Exceptions & files",
+               "structs": "Stacks, queues, linked lists", "recursion": "Recursion",
+               "algos": "Searching & sorting", "security": "Hashing & encryption"}
+FINAL_TAB = {"classes": "oop", "inherit": "inherit", "special": "special", "errors": "errors",
+             "structs": "structs", "recursion": "algos", "algos": "algos", "security": "security"}
+
+
+def _midterm_tags(q):
+    tags = set()
+    src = q["code"] or ""
+    text = (q["prompt"] + " " + " ".join(q["choices"])).lower()
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        for n in ast.walk(tree):
+            if isinstance(n, ast.BinOp):
+                if isinstance(n.op, ast.Mod):
+                    tags.add("fmt" if isinstance(n.left, ast.Constant) and isinstance(n.left.value, str) else "mod")
+                elif isinstance(n.op, ast.FloorDiv):
+                    tags.add("mod")
+            elif isinstance(n, ast.BoolOp):
+                tags.add("logic")
+            elif isinstance(n, ast.Compare) and len(n.ops) > 1:
+                tags.add("logic")
+            elif isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
+                tags.add("logic")
+            elif isinstance(n, ast.If):
+                tags.add("flow")
+                if isinstance(n.test, (ast.Name, ast.UnaryOp, ast.BoolOp)) or (
+                        isinstance(n.test, ast.Compare) and any(isinstance(o, (ast.Is, ast.IsNot)) for o in n.test.ops)):
+                    tags.add("logic")
+            elif isinstance(n, (ast.For, ast.While, ast.Break, ast.Continue, ast.Pass)):
+                tags.add("flow")
+            elif isinstance(n, (ast.FunctionDef, ast.Return)):
+                tags.add("funcs")
+            elif isinstance(n, ast.JoinedStr):
+                tags.add("fmt")
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                tags.add("imports")
+            elif isinstance(n, ast.Call):
+                f = n.func
+                if isinstance(f, ast.Name) and f.id in ("int", "float", "str", "input", "isinstance", "type"):
+                    tags.add("types")
+                elif isinstance(f, ast.Name) and f.id == "range":
+                    tags.add("flow")
+                elif isinstance(f, ast.Attribute):
+                    if f.attr in ("lower", "upper", "strip", "split", "join", "replace"):
+                        tags.add("strings")
+                    elif f.attr in ("append", "insert", "remove", "pop", "sort", "get"):
+                        tags.add("lists")
+                    elif f.attr == "format":
+                        tags.add("fmt")
+            elif isinstance(n, ast.Subscript):
+                tags.add("strings" if isinstance(n.slice, ast.Slice) else "lists")
+            elif isinstance(n, (ast.List, ast.Dict)):
+                tags.add("lists")
+            elif isinstance(n, ast.Constant) and isinstance(n.value, str) and ("\n" in n.value or "\\" in n.value):
+                tags.add("fmt")
+    if any(w in text for w in ("immutable", "slicing", "s[1:4]")):
+        tags.add("strings")
+    if "mutable" in text and "immutable" not in text:
+        tags.add("lists")
+    if "comment" in text or src.lstrip().startswith("#"):
+        tags.add("fmt")
+    if "int(" in text or "float" in text or " str" in text or "string" in text and "input" in text:
+        tags.add("types")
+    if "falsy" in text or "truthy" in text or "none" in text and "is none" in text:
+        tags.add("logic")
+    return [k for k in MIDTERM_CONCEPTS if k in tags]
+
+
+FINAL_WORDS = {
+    "classes": ("self", "constructor", "__init__", "class variable", "instance"),
+    "inherit": ("overrid", "subclass", "inherit", "super()", "parent class", "polymorph"),
+    "special": ("@property", "setter", "getter", "mangl", "__var", "double underscore", "@classmethod",
+                "@staticmethod", "static method", "class method", "classmethod", "staticmethod"),
+    "errors": ("exception", "finally", "raise", "file that"),
+    "structs": ("stack", "queue", "linked list", "node", "lifo", "fifo"),
+    "recursion": ("recurs", "base case", "stack overflow"),
+    "algos": ("binary search", "bubble sort", "greedy", "coin change", "sorted"),
+    "security": ("hash", "encrypt", "salt", "password"),
+}
+# Hand-checked skills for every Final question. (The automatic tagger below is only the fallback
+# for a question that is not listed here.)
+FINAL_TAG_FIXES = {}
+for _src, _table in (
+    ("Final 1", {"classes": [1, 2, 3, 11, 12], "inherit": [4, 5, 6], "special": [7, 8, 9, 10, 12],
+                 "errors": [13, 14, 15, 16], "structs": [17, 18, 19], "algos": [20, 21, 22, 23, 26],
+                 "recursion": [24, 25]}),
+    ("Final 2", {"classes": [1, 2, 4, 5, 6, 9, 34], "inherit": [7, 31], "special": [3, 8, 10, 18, 19, 20, 32],
+                 "errors": [11, 12, 13, 17, 26, 27], "structs": [15, 16], "recursion": [14, 21, 22, 30],
+                 "algos": [23, 24, 28], "security": [25, 29, 33, 35]}),
+    ("Final Bonus", {"classes": [1, 2, 3, 11, 12], "inherit": [4, 5, 6, 7], "special": [8, 9, 10, 11, 12],
+                     "errors": [13, 14, 15, 16], "structs": [17, 18, 19], "algos": [20, 21, 22, 24],
+                     "recursion": [23], "security": [25]}),
+):
+    for _tag, _nums in _table.items():
+        for _n in _nums:
+            FINAL_TAG_FIXES[(_src, _n)] = (FINAL_TAG_FIXES.get((_src, _n), "") + " " + _tag).strip()
+
+
+def _final_tags(q):
+    fixed = FINAL_TAG_FIXES.get((q["source"], q["num"]))
+    if fixed is not None:
+        return [k for k in FINAL_CONCEPTS if k in fixed.split()]
+    tags = set()
+    src = q["code"] or ""
+    text = (q["prompt"] + " " + " ".join(q["choices"])).lower()
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        for n in ast.walk(tree):
+            if isinstance(n, ast.ClassDef):
+                bases = [b.id for b in n.bases if isinstance(b, ast.Name) and b.id != "object"]
+                if any(b.endswith(("Error", "Exception")) for b in bases):
+                    tags.add("errors")
+                    continue
+                tags.add("classes")
+                if bases:
+                    tags.add("inherit")
+                for item in n.body:
+                    if isinstance(item, ast.FunctionDef) and (
+                            item.decorator_list or (item.name.startswith("__") and item.name.endswith("__")
+                                                    and item.name != "__init__")):
+                        tags.add("special")
+            elif isinstance(n, ast.Attribute):
+                if n.attr.startswith("__") and not n.attr.endswith("__"):
+                    tags.add("special")
+                elif n.attr.startswith("_") and "__" in n.attr[1:] and not n.attr.endswith("__"):
+                    tags.add("special")
+            elif isinstance(n, (ast.Try, ast.Raise)):
+                tags.add("errors")
+            elif isinstance(n, ast.Call):
+                f = n.func
+                if isinstance(f, ast.Name):
+                    if f.id == "super":
+                        tags.add("inherit")
+                    elif f.id == "open":
+                        tags.add("errors")
+                    elif f.id == "hash":
+                        tags.add("security")
+                    elif f.id == "sorted":
+                        tags.add("algos")
+                elif isinstance(f, ast.Attribute):
+                    if f.attr in ("pop", "popleft", "appendleft", "push", "enqueue", "dequeue"):
+                        tags.add("structs")
+                    elif f.attr == "sort":
+                        tags.add("algos")
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                mods = [a.name for a in n.names] + [getattr(n, "module", None) or ""]
+                roots = {m.split(".")[0] for m in mods}
+                if roots & {"hashlib", "cryptography", "secrets", "hmac"}:
+                    tags.add("security")
+                if "collections" in roots:
+                    tags.add("structs")
+            elif isinstance(n, ast.FunctionDef):
+                if any(isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == n.name
+                       for c in ast.walk(n)):
+                    tags.add("recursion")
+                if any(w in n.name.lower() for w in ("search", "sort", "greedy")):
+                    tags.add("algos")
+    for tag, words in FINAL_WORDS.items():
+        if any(w in text for w in words):
+            tags.add(tag)
+    return [k for k in FINAL_CONCEPTS if k in tags]
+
+
+def tally_concepts(stats, q, correct):
+    """Count one answered/skipped question in the per-skill scores of a quiz: {tag: [right, total]}."""
+    for tag in q.get("tags", []):
+        st = stats.setdefault(tag, [0, 0])
+        st[1] += 1
+        st[0] += 1 if correct else 0
+
+
+def weak_concepts(course, stats):
+    """The skills of this quiz that went badly (under 75% right)."""
+    return [k for k in course["concepts"] if k in stats and stats[k][0] / stats[k][1] < 0.75]
+
+
+def concept_pool(course, keys):
+    """Every question of ONE exam side that practices any of the given skills."""
+    keys = [keys] if isinstance(keys, str) else list(keys)
+    return [q for q in course_questions(course) if any(k in q["tags"] for k in keys)]
+
+
+# --- cheat sheets: every "result" in the live tables is computed by Python itself ------------
+def _freeze_risk(tree):
+    """Why an expression typed into a cheat sheet's Try-it box is refused ('' = it is fine).
+    A single huge calculation can't be interrupted, so the dangerous ones are not started."""
+    def has_seq(node):
+        return any(isinstance(m, (ast.List, ast.Tuple, ast.JoinedStr)) or
+                   (isinstance(m, ast.Constant) and isinstance(m.value, (str, bytes)))
+                   or (isinstance(m, ast.Call) and isinstance(m.func, ast.Name) and m.func.id in ("str", "list", "range"))
+                   for m in ast.walk(node))
+    repeats = 0
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool) \
+                and abs(n.value) >= 10 ** 7:
+            return "numbers that big aren't allowed here"
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mult) and (has_seq(n.left) or has_seq(n.right)):
+            repeats += 1
+            other = n.right if has_seq(n.left) else n.left
+            if not (isinstance(other, ast.Constant) and isinstance(other.value, int) and 0 <= other.value <= 10000):
+                return "text/list repeats must use a plain number up to 10,000"
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Pow):
+            if any(isinstance(m, ast.BinOp) and isinstance(m.op, ast.Pow) for m in ast.walk(n) if m is not n):
+                return "stacked ** isn't allowed here (it can freeze the computer)"
+            if isinstance(n.right, ast.Constant) and isinstance(n.right.value, (int, float)) and abs(n.right.value) > 100:
+                return "exponents over 100 aren't allowed here"
+    if repeats > 1:
+        return "only one text/list repeat per expression, please"
+    return ""
+
+
+def cheat_run(src, ns):
+    """Run one cheat-sheet row in `ns`.  -> (result text, type name, error text)
+    A statement (like  x = 5) gives ('', '', '')."""
+    res = console_eval(src, ns)
+    if res["error"]:
+        return ("", "", res["error"].split("\n")[0])
+    if res["value"] is not None:
+        return (res.get("holds") or res["value"], res["vtype"], "")
+    mode = _compile_console(textwrap.dedent(src).strip("\n"))[0]
+    return ("None", "NoneType", "") if mode == "eval" else ("", "", "")
+
+
+def cheat_namespace(setup=""):
+    ns = build_namespace(None)
+    if setup:
+        console_eval(setup, ns)
+    return ns
+
+
+def eval_expr(expr, setup=""):
+    """Evaluate ONE expression typed by the user.  -> (result text, type name, error text)"""
+    expr = expr.strip()
+    if not expr:
+        return ("", "", "")
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError as e:
+        return ("", "", f"SyntaxError: {e.msg}   (this box takes ONE expression, like  7 % 3)")
+    except (ValueError, RecursionError, MemoryError):
+        return ("", "", "Python can't read that expression")
+    risk = _freeze_risk(tree)
+    if risk:
+        return ("", "", risk)
+    return cheat_run(expr, cheat_namespace(setup))
+
+
+_CHEAT_CACHE = {}
+
+
+def cheat_rows(block):
+    """[(expression, note, result text, type name, error text)] for one live block (worked out once).
+    "chain": the rows run one after another on the same variables, like lines typed into a console.
+    Otherwise every row starts fresh from the block's setup code."""
+    key = id(block)
+    if key not in _CHEAT_CACHE:
+        setup = code(block["setup"]) if block.get("setup") else ""
+        rows = []
+        ns = cheat_namespace(setup) if block.get("chain") else None
+        for expr, note in block["rows"]:
+            rows.append((expr, note) + cheat_run(expr, ns if ns is not None else cheat_namespace(setup)))
+        _CHEAT_CACHE[key] = rows
+    return _CHEAT_CACHE[key]
+
+
+MIDTERM_CHEAT = [
+    {"key": "types", "title": "int / float / str", "blocks": [
+        {"kind": "static", "heading": "The types you mix up", "cols": ["Type", "What it is", "Looks like", "type() says"],
+         "widths": [9, 42, 22],
+         "rows": [("int", "a whole number (no decimal point)", "7   -3   0", "int"),
+                  ("float", "a number WITH a decimal point", "7.0   3.14   -0.5", "float"),
+                  ("str", "text: anything in quotes, even digits", "'7'   \"hi\"   ''", "str"),
+                  ("bool", "True or False", "True   False", "bool"),
+                  ("input()", "ALWAYS returns a str (even if you type digits)", "'7.5'", "str")]},
+        {"kind": "live", "heading": "Converting between types", "rows": [
+            ("int('7')", "text of a whole number -> int"),
+            ("int('7.5')", "ValueError: int() can't read text with a decimal point"),
+            ("int(float('7.5'))", "go through float first, then cut the decimals"),
+            ("int(7.5)", "int() CUTS OFF decimals, it doesn't round"),
+            ("int(-7.5)", "cuts toward zero (not down)"),
+            ("float('7')", "text -> float, so it gets a .0"),
+            ("float(7)", "int -> float"),
+            ("float('abc')", "ValueError: not a number"),
+            ("str(7)", "number -> text"),
+            ("str(7.0)", "keeps the .0"),
+            ("str(75.00)", "str() drops trailing zeros (75.0, not 75.00)"),
+            ("int(' 7 ')", "spaces around the digits are OK"),
+            ("int('abc')", "ValueError: not a number")]},
+        {"kind": "live", "heading": "Mixing types with operators", "rows": [
+            ("7 + 7", "int + int adds"),
+            ("'7' + '7'", "str + str JOINS text (no math)"),
+            ("'7' * 3", "str * int REPEATS text"),
+            ("'7' + 7", "TypeError: can't add str and int"),
+            ("'Score: ' + 90", "TypeError: use f\"Score: {90}\" or str(90)"),
+            ("7 / 2", "/ always gives a float"),
+            ("6 / 3", "still a float: 2.0"),
+            ("7 // 2", "// floors to a whole number"),
+            ("7.0 // 2", "float // int gives a float"),
+            ("5 + 2.0", "int + float gives a float"),
+            ("2 ** 3", "** is exponent"),
+            ("'5' == 5", "text never equals a number"),
+            ("5 == 5.0", "int and float CAN be equal")]},
+        {"kind": "static", "heading": "Which one do I need?", "cols": ["I have...", "I want...", "Use"],
+         "widths": [34, 34],
+         "rows": [("text of digits (from input())", "a whole number", "int(text)"),
+                  ("text with a decimal point", "a decimal number", "float(text)"),
+                  ("a number", "text to join with +", "str(n)  or an f-string"),
+                  ("text and a number to print", "one line of output", "print(f\"Score: {n}\")")]}]},
+    {"key": "logic", "title": "True / False logic", "blocks": [
+        {"kind": "live", "heading": "FALSY values (count as False)", "rows": [
+            ("bool(0)", "zero is falsy"), ("bool(0.0)", "float zero too"), ("bool('')", "the empty string"),
+            ("bool([])", "empty list"), ("bool({})", "empty dict"), ("bool(None)", "None"), ("bool(False)", "False")]},
+        {"kind": "live", "heading": "TRUTHY values (count as True) - the tricky ones", "rows": [
+            ("bool(1)", "any non-zero number"), ("bool(-1)", "negative counts too"),
+            ("bool(0.5)", "any non-zero float"), ("bool('0')", "text '0' is NOT empty -> truthy!"),
+            ("bool('False')", "any non-empty text is truthy"), ("bool(' ')", "a space is not empty"),
+            ("bool([0])", "a list with an item is truthy"), ("bool('a')", "non-empty text")]},
+        {"kind": "live", "heading": "and / or / not return VALUES (not just True / False)", "rows": [
+            ("0 or 5", "or -> the first TRUTHY value"), ("5 or 0", "5 is truthy, so it stops there"),
+            ("0 or 0", "none truthy -> returns the LAST value"), ("5 or 7", "first truthy: 5"),
+            ("0 and 5", "and -> the first FALSY value"), ("5 and 0", "5 truthy, keep going -> last value 0"),
+            ("5 and 7", "none falsy -> returns the LAST value"), ("'' or 'hi'", "'' is falsy"),
+            ("'hi' and 0", "'hi' truthy -> returns 0"), ("None or 0", "both falsy -> last one"),
+            ("not 0", "not ALWAYS returns True or False"), ("not 5", "5 is truthy -> not 5 is False"),
+            ("not ''", "empty text is falsy -> True"), ("0 == False", "0 equals False"),
+            ("0 is False", "equal is not the same object"), ("(0 or 5) and not (0 and 5)", "5 and True -> True")]},
+        {"kind": "static", "heading": "Rules to memorize", "cols": ["Expression", "What Python does"], "widths": [14],
+         "rows": [("a or b", "returns a if a is truthy, otherwise b"),
+                  ("a and b", "returns a if a is FALSY, otherwise b"),
+                  ("not a", "always gives True or False (flips the truthiness)"),
+                  ("order", "not first, then and, then or  (use parentheses!)"),
+                  ("short-circuit", "or stops at the first truthy, and stops at the first falsy; the rest never runs")]},
+        {"kind": "static", "heading": "Truth table", "cols": ["A", "B", "A and B", "A or B", "not A"],
+         "widths": [8, 8, 11, 10],
+         "rows": [("True", "True", "True", "True", "False"), ("True", "False", "False", "True", "False"),
+                  ("False", "True", "False", "True", "True"), ("False", "False", "False", "False", "True")]},
+        {"kind": "live", "heading": "Comparisons always give True / False", "rows": [
+            ("1 < 5 < 10", "chained: 1 < 5 AND 5 < 10"), ("10 > 5 > 6", "10 > 5 AND 5 > 6 -> False"),
+            ("'Bob' == 'bob'", "capital letters matter"), ("None == 0", "None is not zero"),
+            ("None is None", "use `is` to test for None"), ("3 != 3.0", "3 and 3.0 are equal")]}]},
+    {"key": "ops", "title": "% and // math", "blocks": [
+        {"kind": "live", "heading": "% is the REMAINDER  (a = b x quotient + remainder)", "rows": [
+            ("7 % 3", "7 = 3 x 2 + 1"), ("6 % 3", "remainder 0 -> divides evenly"),
+            ("3 % 7", "smaller % bigger = the smaller number itself"), ("0 % 5", "zero"),
+            ("10 % 10", "always 0 when equal"), ("-7 % 3", "result takes the sign of the RIGHT number"),
+            ("7 % -3", "negative right side -> negative result"), ("7.5 % 2", "works with floats too"),
+            ("8 % 2 == 0", "even number test: True"), ("7 % 2 == 0", "odd number: False"),
+            ("7 % 2", "odd numbers leave remainder 1")]},
+        {"kind": "live", "heading": "// is FLOOR division (rounds DOWN)", "rows": [
+            ("7 // 2", "3.5 rounded down"), ("-7 // 2", "-3.5 rounded DOWN toward negative infinity: -4"),
+            ("7.0 // 2", "float in, float out"), ("7 / 2", "/ is true division (a float)"),
+            ("6 / 3", "/ is always a float"), ("divmod(7, 2)", "(quotient, remainder) together")]},
+        {"kind": "live", "heading": "Order of operations", "rows": [
+            ("5 + 3 * 2", "multiply first"), ("(5 + 3) * 2", "parentheses first"),
+            ("2 ** 3", "exponent before * and +"), ("-2 ** 2", "** before the minus sign"),
+            ("10 - 2 - 3", "left to right"), ("2 + 3 > 4 and 1", "math, then comparison, then and")]},
+        {"kind": "static", "heading": "Handy patterns", "cols": ["Test", "Meaning"], "widths": [16],
+         "rows": [("n % 2 == 0", "n is even"), ("n % 2 == 1", "n is odd"), ("n % k == 0", "n is divisible by k"),
+                  ("n % 10", "the last digit of n"), ("n // 10", "n without its last digit")]}]},
+    {"key": "fmt", "title": "Printing & formatting", "blocks": [
+        {"kind": "live", "heading": "f-strings and format specs", "rows": [
+            ("f'{3.14159:.2f}'", ".2f = 2 decimals"), ("f'{7:>5}'", ">5 = right-align in 5 characters"),
+            ("f'{7:05}'", "05 = pad with zeros to width 5"), ("f'{1234567:,}'", ", = thousands separators"),
+            ("f'{3+4=}'", "= prints the expression AND its value")]},
+        {"kind": "live", "heading": "% formatting", "rows": [
+            ("'%d' % 3.7", "%d = integer (cuts decimals)"), ("'%s' % 3.7", "%s = any value as text"),
+            ("'%f' % 2.5", "%f = float, 6 decimals by default"), ("'%.2f' % 2.5", "%.2f = 2 decimals"),
+            ("'%5.1f' % 3.14159", "width 5, 1 decimal, right-aligned"), ("'%-4d' % 42", "- = left-align"),
+            ("'%x' % 255", "%x = lowercase hex, no 0x"), ("'%06.2f' % 95.678", "width 6, zero-padded")]},
+        {"kind": "live", "heading": "Escapes (the REPR shows what is really inside)", "rows": [
+            ("'Line1\\nLine2'", "\\n is ONE newline character"), ("'a\\tb'", "\\t is a tab"),
+            ("'C:\\\\temp'", "\\\\ is ONE backslash"), ("'say \"hi\"'", "quotes inside the other kind of quotes"),
+            ("'\\\\n'", "backslash + n: two characters, NOT a newline")]}]},
+    {"key": "seq", "title": "Strings & lists", "blocks": [
+        {"kind": "live", "heading": "Slicing  [start:stop:step]  (stop is NOT included)", "rows": [
+            ("'abcdef'[1:4]", "indexes 1, 2, 3"), ("'abcdef'[:3]", "first 3"), ("'abcdef'[-2:]", "last 2"),
+            ("'abcdef'[::-1]", "reversed"), ("'abcdef'[::2]", "every 2nd"), ("'abcdef'[0]", "first character"),
+            ("len('abcdef')", "length"), ("'hi'[1:4]", "slices never crash; you just get less")]},
+        {"kind": "live", "heading": "String methods RETURN a new string", "rows": [
+            ("'Hello'.lower()", "all lowercase"), ("' hi '.strip()", "removes outer spaces"),
+            ("'a,b'.split(',')", "text -> list"), ("'-'.join(['a', 'b'])", "list -> text"),
+            ("'hello'.replace('l', 'L')", "replaces EVERY match"), ("'a' in 'cat'", "membership test")]},
+        {"kind": "live", "heading": "Lists and dictionaries", "rows": [
+            ("[3, 1, 2].sort()", "sort() sorts IN PLACE and returns None"), ("sorted([3, 1, 2])", "sorted() returns a NEW list"),
+            ("sorted('cab')", "a list of characters"), ("list('abc')", "text -> list of letters"),
+            ("[1, 2, 3][-1]", "last item"), ("[0] * 3", "repeat a list"), ("{'a': 1}.get('b')", "missing key -> None"),
+            ("{'a': 1}.get('b', 9)", "missing key -> your default"), ("'x' in {'x': 1}", "in checks the KEYS")]},
+        {"kind": "static", "heading": "Mutable vs immutable", "cols": ["Type", "Can change in place?"], "widths": [14],
+         "rows": [("str", "NO: s[0] = 'b' is a TypeError (build a new string)"), ("int / float / tuple", "NO"),
+                  ("list / dict", "YES: a.append(1) changes the list for EVERY name pointing to it"),
+                  ("b = a", "b is another NAME for the same list"), ("b = a[:]", "b is a COPY")]}]},
+]
+
+FINAL_CHEAT = [
+    {"key": "oop", "tab": "Classes", "title": "Classes & objects", "blocks": [
+        {"kind": "live", "heading": "Making and using objects", "setup": '''
+            class Dog:
+                species = "Canine"            # class variable: ONE copy, shared by every Dog
+
+                def __init__(self, name):     # runs by itself when a Dog is created
+                    self.name = name          # instance variable: one per object
+
+                def speak(self):
+                    return self.name + " says woof"
+
+            a = Dog("Rex")
+            b = Dog("Fido")
+            ''', "rows": [
+            ("a.name", "each object keeps its OWN name"),
+            ("b.name", "a different object, a different value"),
+            ("a.speak()", "inside speak, self IS a"),
+            ("Dog.speak(a)", "what a.speak() really means: Python passes a in as self"),
+            ("type(a).__name__", "the class the object was made from"),
+            ("isinstance(a, Dog)", "is a a Dog?"),
+            ("vars(a)", "everything stored ON the object (species is not in here)"),
+            ("a is b", "two separate objects"),
+            ("Dog('Rex') == a", "without __eq__, == only asks: the very same object?"),
+            ("a.age", "AttributeError: nothing ever created self.age"),
+            ("Dog()", "TypeError: __init__ needs a name")]},
+        {"kind": "live", "chain": True, "heading": "Class variable vs instance variable  (read top to bottom)",
+         "setup": '''
+            class Dog:
+                species = "Canine"
+
+                def __init__(self, name):
+                    self.name = name
+
+            a = Dog("Rex")
+            b = Dog("Fido")
+            ''', "rows": [
+            ("a.species", "not on a, so Python looks on the class"),
+            ("a.species = 'Wolf'", "assigning through an OBJECT makes a new instance variable on a only"),
+            ("a.species", "a's own attribute now hides the class one"),
+            ("b.species", "b still sees the class variable"),
+            ("Dog.species = 'Dog'", "assigning through the CLASS changes the shared one"),
+            ("b.species", "every object without its own copy sees the change"),
+            ("a.species", "a keeps its own"),
+            ("vars(a)", "a's own attributes"),
+            ("vars(b)", "b never got its own species")]},
+        {"kind": "live", "chain": True, "heading": "The shared-list trap", "setup": '''
+            class Team:
+                members = []                  # ONE list, stored on the class
+
+                def add(self, who):
+                    self.members.append(who)  # changes that one shared list
+
+            t1 = Team()
+            t2 = Team()
+            ''', "rows": [
+            ("t1.add('Ann')", "a method with no return gives None"),
+            ("t2.members", "t2 sees Ann too: it is the same list"),
+            ("t1.members is t2.members", "one list, reached from both objects"),
+            ("vars(t1)", "nothing is stored on t1 itself")]},
+        {"kind": "live", "chain": True, "heading": "self.count += 1 on a class variable", "setup": '''
+            class Counter:
+                count = 0
+
+                def bump(self):
+                    self.count += 1           # reads the class's 0, then stores 1 ON the object
+
+            c = Counter()
+            d = Counter()
+            ''', "rows": [
+            ("c.bump()", "runs self.count = self.count + 1"),
+            ("c.count", "c now has its OWN count"),
+            ("d.count", "d still reads the class variable"),
+            ("Counter.count", "the class variable never changed (use Counter.count += 1 for that)")]},
+        {"kind": "static", "heading": "Words to know", "cols": ["Word", "Meaning"], "widths": [20],
+         "rows": [("class", "the blueprint: says what every object of this kind has and can do"),
+                  ("object / instance", "one thing built from the class:  Dog('Rex')"),
+                  ("__init__", "the constructor: Python calls it automatically when an object is created"),
+                  ("self", "the object the method was called on (Python passes it in for you)"),
+                  ("instance variable", "self.name = ...   stored on ONE object"),
+                  ("class variable", "written in the class body: ONE copy shared by all objects"),
+                  ("method", "a function inside a class; call it with  obj.method()")]}]},
+    {"key": "inherit", "tab": "Inheritance", "title": "Inheritance & super()", "blocks": [
+        {"kind": "live", "heading": "Who answers the call?", "setup": '''
+            class Animal:
+                def __init__(self, name):
+                    self.name = name
+
+                def speak(self):
+                    return "..."
+
+                def intro(self):
+                    return self.name + " says " + self.speak()
+
+            class Dog(Animal):                # Dog inherits everything from Animal
+                def speak(self):              # same name -> OVERRIDES the parent's method
+                    return "Woof"
+
+            class Puppy(Dog):
+                def speak(self):
+                    return super().speak() + "!"   # the parent's version, plus more
+
+            a = Animal("Generic")
+            d = Dog("Rex")
+            p = Puppy("Bit")
+            ''', "rows": [
+            ("a.speak()", "Animal's own method"),
+            ("d.speak()", "Dog overrides it"),
+            ("p.speak()", "super().speak() runs Dog's version, then adds !"),
+            ("d.intro()", "intro is inherited, but self.speak() still picks DOG's speak (self is a Dog)"),
+            ("d.name", "Dog has no __init__ of its own, so Animal's ran"),
+            ("isinstance(d, Animal)", "a Dog IS an Animal"),
+            ("isinstance(a, Dog)", "but an Animal is not a Dog"),
+            ("isinstance(p, Animal)", "works through every level"),
+            ("type(d) == Animal", "type() is exact: parents don't count"),
+            ("issubclass(Puppy, Animal)", "the class-to-class version"),
+            ("[c.__name__ for c in Puppy.__mro__]", "the order Python searches for a method")]},
+        {"kind": "live", "heading": "Forgetting super().__init__()", "setup": '''
+            class Parent:
+                def __init__(self):
+                    self.money = 100
+
+            class Forgot(Parent):
+                def __init__(self):           # replaces Parent.__init__ ...
+                    self.toys = 3             # ...and never calls it
+
+            class Remembered(Parent):
+                def __init__(self):
+                    super().__init__()        # run the parent's __init__ first
+                    self.toys = 3
+
+            f = Forgot()
+            r = Remembered()
+            ''', "rows": [
+            ("f.toys", "set by Forgot.__init__"),
+            ("f.money", "AttributeError: Parent.__init__ never ran, so money was never created"),
+            ("r.money", "super().__init__() created it"),
+            ("vars(r)", "both attributes are on the object")]},
+        {"kind": "static", "heading": "Rules to memorize", "cols": ["Idea", "What it means"], "widths": [24],
+         "rows": [("class Dog(Animal):", "Dog gets every method and class variable of Animal"),
+                  ("overriding", "a method with the SAME NAME in the child replaces the parent's"),
+                  ("super().method()", "call the parent's version from inside the child"),
+                  ("super().__init__(...)", "NOT automatic once the child has its own __init__"),
+                  ("lookup order", "the object, then its class, then the parent, then the parent's parent..."),
+                  ("polymorphism", "the same call (x.speak()) does different things for different classes")]}]},
+    {"key": "special", "tab": "Properties & more", "title": "Properties & special methods", "blocks": [
+        {"kind": "live", "chain": True, "heading": "@property: a method that looks like an attribute  (read top to bottom)",
+         "setup": '''
+            class Account:
+                def __init__(self):
+                    self._balance = 0         # one underscore: "please treat this as private"
+
+                @property
+                def balance(self):            # runs when the code READS acct.balance
+                    return self._balance
+
+                @balance.setter
+                def balance(self, value):     # runs when the code ASSIGNS acct.balance = ...
+                    if value < 0:
+                        raise ValueError("balance can't be negative")
+                    self._balance = value
+
+            acct = Account()
+            ''', "rows": [
+            ("acct.balance", "no ( ): reading it runs the getter"),
+            ("acct.balance = 50", "assigning runs the setter, which can check the value first"),
+            ("acct.balance", "the setter stored it"),
+            ("acct.balance = -5", "ValueError: the setter refused it"),
+            ("acct.balance", "still 50: the bad value was never stored"),
+            ("acct.balance()", "TypeError: it gives a VALUE now, there is nothing to call")]},
+        {"kind": "live", "heading": "A property with no setter is read-only", "setup": '''
+            class Circle:
+                def __init__(self, r):
+                    self._r = r
+
+                @property
+                def area(self):
+                    return 3 * self._r ** 2
+
+            c = Circle(2)
+            ''', "rows": [
+            ("c.area", "computed every time it is read"),
+            ("c.area = 99", "AttributeError: there is no setter")]},
+        {"kind": "live", "chain": True, "heading": "__two underscores = name mangling  (read top to bottom)",
+         "setup": '''
+            class Vault:
+                def __init__(self):
+                    self.__code = 1234        # Python renames this to _Vault__code
+
+                def check(self):
+                    return self.__code        # inside the class the short name works
+
+            v = Vault()
+            ''', "rows": [
+            ("v.check()", "inside the class: fine"),
+            ("v.__code", "AttributeError: outside the class that name does not exist"),
+            ("v._Vault__code", "the mangled name works (so it is not real security)"),
+            ("v.__code = 9999", "outside the class this makes a NEW attribute really called __code"),
+            ("v.check()", "the real one is untouched"),
+            ("vars(v)", "two different attributes")]},
+        {"kind": "live", "heading": "@classmethod and @staticmethod", "setup": '''
+            class Pizza:
+                sold = 0                      # class-level data
+
+                def __init__(self, size):
+                    self.size = size
+                    Pizza.sold += 1
+
+                @classmethod
+                def total(cls):               # gets the CLASS as cls - no object needed
+                    return cls.sold
+
+                @staticmethod
+                def slices(size):             # gets nothing automatically: a plain function in the class
+                    return size * 2
+
+            p = Pizza(8)
+            q = Pizza(10)
+            ''', "rows": [
+            ("Pizza.total()", "called on the class: counts every Pizza made"),
+            ("p.total()", "works through an object too - cls is still Pizza"),
+            ("Pizza.slices(8)", "no self, no cls: only the arguments you pass"),
+            ("p.size", "ordinary instance data")]},
+        {"kind": "live", "heading": "__str__ and __eq__", "setup": '''
+            class Plain:
+                def __init__(self, w):
+                    self.w = w
+
+            class Smart:
+                def __init__(self, w):
+                    self.w = w
+
+                def __str__(self):            # what print() and str() show
+                    return f"Smart({self.w})"
+
+                def __eq__(self, other):      # what == means for this class
+                    return self.w == other.w
+            ''', "rows": [
+            ("str(Smart(3))", "__str__ decides the text"),
+            ("f'{Smart(3)}'", "f-strings and print() use __str__ too"),
+            ("Smart(3) == Smart(3)", "__eq__ compares the contents"),
+            ("Smart(3) is Smart(3)", "still two different objects"),
+            ("Plain(3) == Plain(3)", "no __eq__: == falls back to `is`"),
+            ("str(Plain(3))[:22]", "no __str__: Python's default  <... object at 0x...>")]},
+        {"kind": "static", "heading": "Which one do I need?", "cols": ["You write", "First parameter", "Use it for"],
+         "widths": [18, 22],
+         "rows": [("def m(self):", "self = the object", "working with ONE object's data"),
+                  ("@classmethod", "cls = the class", "class-level data shared by all the objects"),
+                  ("@staticmethod", "(none)", "a helper that needs neither the object nor the class"),
+                  ("@property", "self", "read obj.x like an attribute, but run code to get it"),
+                  ("@x.setter", "self, value", "check or update when the code does  obj.x = value"),
+                  ("_name", "-", "a polite hint: private, please don't touch"),
+                  ("__name", "-", "name mangling: stored as _ClassName__name")]}]},
+    {"key": "errors", "tab": "Exceptions & files", "title": "Exceptions & files", "blocks": [
+        {"kind": "live", "heading": "Which error is it?", "rows": [
+            ("int('ten')", "ValueError: the right type (str) but a VALUE it can't use"),
+            ("5 + '5'", "TypeError: these TYPES don't work together"),
+            ("10 / 0", "ZeroDivisionError"),
+            ("{'a': 1}['b']", "KeyError: no such dictionary key"),
+            ("[1, 2, 3][5]", "IndexError: no such position"),
+            ("total_price", "NameError: no variable with that name exists"),
+            ("'abc'.push(1)", "AttributeError: a str has no such method"),
+            ("open('no_such_file.txt')", "FileNotFoundError: reading a file that isn't there"),
+            ("int('10')", "no error at all"),
+            ("issubclass(KeyError, Exception)", "every one of these is a kind of Exception")]},
+        {"kind": "live", "heading": "try / except / else / finally - which parts run?", "setup": '''
+            def test(x):
+                ran = []
+                try:
+                    ran.append("try")
+                    10 / x
+                    ran.append("rest of try")
+                except ZeroDivisionError:
+                    ran.append("except")
+                else:
+                    ran.append("else")
+                finally:
+                    ran.append("finally")
+                return ran
+            ''', "rows": [
+            ("test(2)", "no error: all of try, then else, then finally"),
+            ("test(0)", "error: the rest of try is SKIPPED; except, then finally"),
+            ("test('a')", "TypeError is not the error named in except, so it escapes (finally still ran first)")]},
+        {"kind": "live", "chain": True, "heading": "finally runs even after a return", "setup": '''
+            log = []
+
+            def divide(a, b):
+                try:
+                    return a / b
+                except ZeroDivisionError:
+                    return "Cannot divide by zero"
+                finally:
+                    log.append("finally ran")     # even though a return already happened
+            ''', "rows": [
+            ("divide(4, 2)", "the try returns..."),
+            ("log", "...but finally still ran before the function ended"),
+            ("divide(4, 0)", "this time the except returns"),
+            ("log", "and finally ran again")]},
+        {"kind": "live", "heading": "raise, and your own exception class", "setup": '''
+            class TooSmall(Exception):        # a custom exception: just inherit from Exception
+                pass
+
+            def check(n):
+                if n < 10:
+                    raise TooSmall(f"{n} is too small")
+                return n
+
+            def careful(n):
+                try:
+                    return check(n)
+                except TooSmall as e:         # e is the exception object
+                    return "Caught: " + str(e)
+
+            def order(value):
+                try:
+                    return int(value)
+                except Exception:             # catches almost everything...
+                    return "general"
+                except ValueError:            # ...so this one can never run
+                    return "specific"
+            ''', "rows": [
+            ("check(12)", "big enough: no error"),
+            ("check(3)", "TooSmall: raise stops the function right there"),
+            ("careful(3)", "the except catches it; str(e) is the message"),
+            ("order('x')", "a ValueError IS an Exception, so the FIRST matching except takes it"),
+            ("issubclass(TooSmall, Exception)", "why  except Exception  would catch it too")]},
+        {"kind": "live", "chain": True, "heading": "Files  (a pretend file - nothing touches your disk)", "rows": [
+            ("f = open('notes.txt', 'w')", "'w' = write: creates the file, or EMPTIES an old one"),
+            ("f.write('hello\\n')", "write returns how many characters it wrote"),
+            ("f.close()", "always close the file (or use  with open(...) as f:)"),
+            ("open('notes.txt').read()", "'r' = read; it is the default mode"),
+            ("open('missing.txt').read()", "FileNotFoundError: you can't read what isn't there"),
+            ("g = open('notes.txt', 'a')", "'a' = append: keep what is there, add at the end"),
+            ("g.write('more\\n')", "5 characters"),
+            ("g.close()", ""),
+            ("open('notes.txt').readlines()", "a list with one string per line")]},
+        {"kind": "static", "heading": "The parts of a try statement", "cols": ["Part", "Runs when"], "widths": [16],
+         "rows": [("try:", "always starts; stops at the first line that raises an error"),
+                  ("except X:", "only if the try raised an X (or a child class of X)"),
+                  ("except X as e:", "the same, and e holds the error object (str(e) is its message)"),
+                  ("else:", "only if the try finished with NO error"),
+                  ("finally:", "ALWAYS - error or not, even after a return"),
+                  ("raise X(...)", "you start an error yourself"),
+                  ("raise", "alone, inside an except: sends the SAME error onward"),
+                  ("except:", "bare: catches everything, so the specific ones must come first")]}]},
+    {"key": "structs", "tab": "Stacks & queues", "title": "Stacks, queues & linked lists", "blocks": [
+        {"kind": "live", "chain": True, "heading": "A stack is LIFO: last in, first out  (a list does it)",
+         "setup": "stack = []", "rows": [
+            ("stack.append(1)", "push 1   (append itself returns None)"),
+            ("stack.append(2)", "push 2"),
+            ("stack.pop()", "pop takes the LAST one in"),
+            ("stack.append(3)", "push 3"),
+            ("stack", "what is left, bottom -> top"),
+            ("stack[-1]", "peek at the top without removing it"),
+            ("stack.pop()", "the top again"),
+            ("stack.pop()", "now it is empty"),
+            ("stack.pop()", "IndexError: popping an EMPTY stack (underflow)"),
+            ("len(stack) == 0", "so check for empty first")]},
+        {"kind": "live", "chain": True, "heading": "A queue is FIFO: first in, first out  (use deque)", "setup": '''
+            from collections import deque
+            queue = deque()
+            ''', "rows": [
+            ("queue.append('A')", "enqueue A at the back"),
+            ("queue.append('B')", "enqueue B"),
+            ("queue.append('C')", "enqueue C"),
+            ("queue.popleft()", "dequeue takes the FIRST one in"),
+            ("queue", "B is now at the front"),
+            ("queue.pop()", "pop() without left takes from the BACK, stack-style"),
+            ("len(queue)", "one left")]},
+        {"kind": "live", "heading": "Linked list: each node points to the next one", "setup": '''
+            class Node:
+                def __init__(self, data, next=None):
+                    self.data = data
+                    self.next = next          # pointer to the following node (None = the end)
+
+            head = Node(1, Node(2, Node(3)))  # 1 -> 2 -> 3 -> None
+
+            def length(node):
+                count = 0
+                while node is not None:       # walk until we fall off the end
+                    count += 1
+                    node = node.next
+                return count
+            ''', "rows": [
+            ("head.data", "the first node"),
+            ("head.next.data", "follow one pointer"),
+            ("head.next.next.data", "follow two"),
+            ("head.next.next.next", "None marks the end of the list"),
+            ("head.next.next.next.data", "AttributeError: None has no .data (you walked off the end)"),
+            ("length(head)", "count by walking the pointers")]},
+        {"kind": "live", "heading": "Dictionaries", "rows": [
+            ("{'a': 1}['a']", "look up by key"),
+            ("{'a': 1}['b']", "KeyError: a missing key with [ ]"),
+            ("{'a': 1}.get('b')", ".get gives None instead of crashing"),
+            ("{'a': 1}.get('b', 0)", "or your own default"),
+            ("'a' in {'a': 1}", "in checks the KEYS"),
+            ("list({'a': 1, 'b': 2}.items())", "(key, value) pairs")]},
+        {"kind": "static", "heading": "Which structure?", "cols": ["Structure", "Add", "Remove", "Think of"],
+         "widths": [18, 24, 26],
+         "rows": [("stack (LIFO)", "push = append(x)", "pop()  takes the top", "a pile of plates, undo, the call stack"),
+                  ("queue (FIFO)", "enqueue = append(x)", "popleft()  takes the front", "a line at a store, print jobs"),
+                  ("singly linked list", "re-point one  next", "re-point one  next", "each node holds data + next"),
+                  ("doubly linked list", "re-point next and prev", "re-point next and prev",
+                   "each node holds data + next + prev")]},
+        {"kind": "static", "heading": "Words to know", "cols": ["Word", "Meaning"], "widths": [18],
+         "rows": [("overflow", "pushing onto a stack that is already FULL (too-deep recursion overflows the call stack)"),
+                  ("underflow", "popping from an EMPTY stack or queue"),
+                  ("head", "the first node of a linked list"),
+                  ("None", "what the last node's next points to")]}]},
+    {"key": "algos", "tab": "Recursion & sorting", "title": "Recursion, searching & sorting", "blocks": [
+        {"kind": "live", "heading": "Recursion: a function that calls itself", "setup": '''
+            def factorial(n):
+                if n == 0:                    # BASE CASE: the answer is known, so stop here
+                    return 1
+                return n * factorial(n - 1)   # recursive case: a smaller version of the problem
+
+            def total(n):
+                if n == 0:
+                    return 0
+                return n + total(n - 1)
+
+            def forever(n):
+                return forever(n + 1)         # no base case
+            ''', "rows": [
+            ("factorial(0)", "the base case answers directly"),
+            ("factorial(1)", "1 * factorial(0)"),
+            ("factorial(4)", "4 * 3 * 2 * 1 * 1"),
+            ("total(3)", "3 + 2 + 1 + 0"),
+            ("forever(1)", "RecursionError: no base case, so the call stack overflows"),
+            ("factorial(-1)", "RecursionError: there IS a base case, but -1, -2, -3... never reaches it")]},
+        {"kind": "live", "heading": "Binary search  (the list MUST be sorted)", "setup": '''
+            def binary_search(data, target):
+                low, high, looks = 0, len(data) - 1, 0
+                while low <= high:
+                    looks += 1
+                    mid = (low + high) // 2   # the middle of what is left
+                    if data[mid] == target:
+                        return mid, looks     # (where it is, how many looks it took)
+                    elif data[mid] < target:
+                        low = mid + 1         # throw away the left half
+                    else:
+                        high = mid - 1        # throw away the right half
+                return -1, looks
+
+            data = [3, 8, 15, 21, 34, 55, 89]
+            ''', "rows": [
+            ("binary_search(data, 21)", "(index, looks): it was the middle item"),
+            ("binary_search(data, 55)", "right half, then found"),
+            ("binary_search(data, 3)", "at most 3 looks for 7 items"),
+            ("binary_search(data, 4)", "-1 = not in the list"),
+            ("binary_search([9, 1, 5, 3, 7], 9)", "NOT sorted: it misses a value that is there"),
+            ("(0 + 6) // 2", "mid for low = 0, high = 6"),
+            ("(10 + 20) // 2", "the usual way to find the middle"),
+            ("10 + (20 - 10) // 2", "same middle, but low + high can't overflow (matters in C / Java)")]},
+        {"kind": "live", "heading": "Bubble sort: swap neighbors that are out of order", "setup": '''
+            def one_pass(data):
+                data = data[:]                # work on a copy
+                for j in range(len(data) - 1):
+                    if data[j] > data[j + 1]:
+                        data[j], data[j + 1] = data[j + 1], data[j]
+                return data
+
+            def bubble_sort(data):
+                data, swaps = data[:], 0
+                for i in range(len(data) - 1):            # n - 1 passes are always enough
+                    for j in range(len(data) - 1 - i):    # the end is already sorted
+                        if data[j] > data[j + 1]:
+                            data[j], data[j + 1] = data[j + 1], data[j]
+                            swaps += 1
+                return data, swaps
+            ''', "rows": [
+            ("one_pass([5, 1, 4, 2])", "after ONE pass the biggest value has bubbled to the end"),
+            ("one_pass(one_pass([5, 1, 4, 2]))", "after two passes"),
+            ("bubble_sort([5, 1, 4, 2])", "(sorted list, number of swaps)"),
+            ("bubble_sort([4, 3, 2, 1])", "worst case (backwards): all n - 1 = 3 passes, 6 swaps"),
+            ("bubble_sort([1, 2, 3, 4])", "already sorted: no swaps"),
+            ("sorted([5, 1, 4, 2])", "what you use in real programs")]},
+        {"kind": "live", "heading": "Greedy coin change: always take the biggest coin that fits", "setup": '''
+            def greedy(amount, coins):
+                used = []
+                for coin in coins:            # coins are listed biggest first
+                    while amount >= coin:
+                        amount -= coin
+                        used.append(coin)
+                return used
+            ''', "rows": [
+            ("greedy(47, [25, 10, 5, 1])", "works perfectly for US coins"),
+            ("greedy(6, [4, 3, 1])", "3 coins... but 3 + 3 would be only 2"),
+            ("greedy(30, [25, 10, 1])", "6 coins; 10 + 10 + 10 would be 3"),
+            ("len(greedy(30, [25, 10, 1]))", "greedy is fast, but NOT always the best answer")]},
+        {"kind": "static", "heading": "The big ideas", "cols": ["Algorithm", "Needs", "Work for n items"], "widths": [18, 28],
+         "rows": [("linear search", "nothing", "up to n looks"),
+                  ("binary search", "a SORTED list", "about log2(n) looks  (1,000,000 items -> 20)"),
+                  ("bubble sort", "nothing", "n - 1 passes, about n x n comparisons"),
+                  ("recursion", "a base case it can reach", "one call-stack frame per call"),
+                  ("greedy", "nothing", "fast, but not always optimal")]}]},
+    {"key": "security", "tab": "Hashing", "title": "Hashing & encryption", "blocks": [
+        {"kind": "live", "heading": "Hashing with hashlib", "setup": '''
+            import hashlib
+
+            def h(text):
+                return hashlib.sha256(text.encode()).hexdigest()
+            ''', "rows": [
+            ("h('hello')[:12]", "the first 12 of its 64 hex characters"),
+            ("h('hello') == h('hello')", "same input -> ALWAYS the same hash"),
+            ("h('hellp')[:12]", "one letter changed: a completely different hash"),
+            ("h('hello') == h('hellp')", "so the hashes don't match"),
+            ("len(h('a'))", "always 64 hex characters..."),
+            ("len(h('a' * 1000))", "...no matter how long the input is"),
+            ("'hello'.encode()", "hashlib needs BYTES: .encode() turns a str into bytes"),
+            ("hashlib.sha256('hello')", "TypeError: you forgot .encode()"),
+            ("h('hunter2') == h('hunter2')", "checking a login: hash the attempt, compare the hashes"),
+            ("h('pw' + 'salt1') == h('pw' + 'salt2')", "a salt makes the same password hash differently")]},
+        {"kind": "static", "heading": "Hashing vs encryption", "cols": ["", "Hashing", "Encryption"], "widths": [20, 40],
+         "rows": [("Direction", "ONE-way: can't be turned back", "TWO-way: decrypt it with the key"),
+                  ("Needs a key?", "no", "yes - and it must stay secret"),
+                  ("Same input twice", "the same output every time", "Fernet: a different token each time"),
+                  ("Output size", "fixed (SHA-256: 64 hex characters)", "grows with the message"),
+                  ("Use it for", "storing passwords, checking a file", "data you must read again later"),
+                  ("In Python", "hashlib.sha256(b).hexdigest()", "Fernet(key).encrypt(b)  /  .decrypt(token)")]},
+        {"kind": "static", "heading": "Fernet, line by line", "cols": ["Line", "What it does"], "widths": [42],
+         "rows": [("from cryptography.fernet import Fernet", "get the encryption tool"),
+                  ("key = Fernet.generate_key()", "a random secret key"),
+                  ("f = Fernet(key)", "an encryptor / decryptor that uses that key"),
+                  ("token = f.encrypt(b'hello')", "bytes in -> scrambled bytes out"),
+                  ("f.decrypt(token)", "b'hello' again - only with the SAME key"),
+                  ("f.decrypt(token).decode()", "'hello' as a str"),
+                  ("a different key", "decrypt fails with InvalidToken")]}]},
+]
+
+
+COURSES["midterm"].update(concepts=MIDTERM_CONCEPTS, concept_short=MIDTERM_SHORT, concept_tab=MIDTERM_TAB,
+                          cheat_tabs=MIDTERM_CHEAT, cheat_blurb="int / float / str, logic, %, f-strings",
+                          cheat_try="0 or 5", tagger=_midterm_tags)
+COURSES["final"].update(concepts=FINAL_CONCEPTS, concept_short=FINAL_SHORT, concept_tab=FINAL_TAB,
+                        cheat_tabs=FINAL_CHEAT, cheat_blurb="classes, exceptions, recursion, sorting",
+                        cheat_try="[3, 1, 2].pop()", tagger=_final_tags)
+for _course in COURSES.values():
+    for _q in course_questions(_course):
+        _q["tags"] = _course["tagger"](_q)
+        _q["course"] = _course["key"]
+
+
+def cheat_tab_for(q):
+    """The cheat-sheet tab that fits a question best (None = no particular one)."""
+    if not q or "course" not in q:
+        return None
+    table = COURSES[q["course"]]["concept_tab"]
+    return next((table[tag] for tag in q.get("tags", []) if tag in table), None)
+
+
+def print_cheat(tab):
+    """One cheat sheet in the terminal."""
+    print("\n" + "=" * 70)
+    print(BOLD(f"   CHEAT SHEET  -  {tab['title']}"))
+    print("=" * 70)
+    for block in tab["blocks"]:
+        print("\n" + BOLD(block["heading"]))
+        if block["kind"] == "live":
+            if block.get("setup"):
+                show_code(code(block["setup"]))
+                print()
+            rows = cheat_rows(block)
+            w = min(44, max(len(r[0].replace("\n", " ")) for r in rows))
+            for expr, note, rep, ty, err in rows:
+                shown = RED(err.split(":")[0]) if err else (f"{rep}  {DIM('(' + ty + ')')}" if ty else DIM("(done)"))
+                print(f"   {expr.replace(chr(10), ' '):<{w}}  ->  {shown}")
+                if note:
+                    print("   " + " " * w + DIM("      " + note))
+        else:
+            widths = block["widths"] + [0]
+            print("   " + DIM("".join(f"{c:<{wd}}" for c, wd in zip(block["cols"], widths))))
+            for row in block["rows"]:
+                print("   " + "".join(f"{c:<{wd}}" for c, wd in zip(row, widths)))
+
+
+def cheat_menu(course):
+    tabs = course["cheat_tabs"]
+    while True:
+        print(f"\nCHEAT SHEETS ({course['name']}) - every result is computed by Python as you look at it.")
+        for i, tab in enumerate(tabs, 1):
+            print(f"  {i}) {tab['title']}")
+        pick = ask("Which one? (Enter = back) > ").strip()
+        if not pick.isdigit() or not 0 < int(pick) <= len(tabs):
+            return
+        print_cheat(tabs[int(pick) - 1])
+        ask(DIM("\n[Enter] back to the list > "))
+
+
+def concept_menu(course):
+    keys = list(course["concepts"])
+    saved = progress().missed(course)
+    print(f"\nPRACTICE BY CONCEPT ({course['name']}) - drill one skill at a time.")
+    for i, k in enumerate(keys, 1):
+        n = len(concept_pool(course, k))
+        m = sum(1 for q in saved if k in q["tags"])
+        extra = DIM(f"   ({m} on your missed list)") if m else ""
+        print(f"  {i}) {course['concepts'][k]:<62} {n:>2} questions{extra}")
+    pick = ask("Which skill? (Enter = back) > ").strip()
+    if pick.isdigit() and 0 < int(pick) <= len(keys):
+        k = keys[int(pick) - 1]
+        run_quiz(concept_pool(course, k), course["concept_short"][k], course)
 
 
 # ===========================================================================
@@ -4775,7 +6531,7 @@ def run_quiz(pool, title, course):
     if shuffle_q:
         random.shuffle(order)
 
-    score, answered, missed = 0, 0, []
+    score, answered, missed, stats = 0, 0, [], {}
     for idx, q in enumerate(order, 1):
         choices = q["choices"][:]
         if shuffle_c:
@@ -4815,6 +6571,9 @@ def run_quiz(pool, title, course):
             missed.append(q)
             print(f"Answer: {'/'.join(correct_letters)}")
         progress().record(course, q, bool(guess) and guess in correct_letters)
+        tally_concepts(stats, q, bool(guess) and guess in correct_letters)
+        chosen = choices[LETTERS.index(guess)] if guess else None
+        events, output, error = [], "", None
 
         if q["code"]:
             events, output, error, note = trace_run(q["code"], q["inputs"], live=False)
@@ -4826,8 +6585,36 @@ def run_quiz(pool, title, course):
             if error:
                 print(RED(f"   -> crashes with {error}"))
         print(BOLD("\nWhy: ") + q["why"])
+        steps = build_steps(events, output, error, q["code"]) if q["code"] else []
+        if chosen is not None and chosen not in q["answer"]:
+            why_not = diagnose(q, chosen, steps, output, error)
+            if why_not:
+                print(BOLD(f"\nWhy your answer ({guess}) isn't right: ") + why_not)
+        if q["tags"]:
+            print(DIM("\nSkills practiced: " + ",  ".join(course["concept_short"][k] for k in q["tags"])))
 
-        cmd = ask(DIM("\n[Enter] next   d = step through it in DEV MODE   q = quit > ")).strip().lower()
+        while True:
+            cmd = ask(DIM("\n[Enter] next   w = why the other options are wrong   s = the code step by step, in words\n"
+                          "c = cheat sheet for this   d = step through it in DEV MODE   q = quit > ")).strip().lower()
+            if cmd == "w":
+                for letter, ch in zip(LETTERS, choices):
+                    if ch not in q["answer"]:
+                        print(f"  {letter}) {diagnose(q, ch, steps, output, error) or DIM('(see the explanation above)')}")
+            elif cmd == "s":
+                told = narrate(q["code"], steps) if steps else []
+                for n, line in enumerate(told, 1):
+                    print(f"  {n:>2}. {line}")
+                if not told:
+                    print(DIM("  (this question has no code that runs)"))
+            elif cmd == "c":
+                key = cheat_tab_for(q)
+                tab = next((x for x in course["cheat_tabs"] if x["key"] == key), None)
+                if tab:
+                    print_cheat(tab)
+                else:
+                    cheat_menu(course)
+            else:
+                break
         if cmd == "d":
             dev_question(q)
         elif cmd == "q":
@@ -4837,6 +6624,15 @@ def run_quiz(pool, title, course):
     if answered:
         pct = round(100 * score / answered)
         print(BOLD(f"Score: {score} / {answered} answered  ({pct}%)"))
+    weak = weak_concepts(course, stats)
+    if stats:
+        print(BOLD("\nBy skill") + DIM("  (under 75% = a weak spot)"))
+        for k in course["concepts"]:
+            if k in stats:
+                right, total = stats[k]
+                line = f"   {course['concept_short'][k]:<32} {right} / {total}"
+                print(RED(line + "   <- weak spot") if k in weak else line)
+        print()
     if missed:
         print("Missed or skipped: " + ", ".join(label(q) for q in missed))
         saved = progress()
@@ -4850,6 +6646,11 @@ def run_quiz(pool, title, course):
                 dev_question(q)
                 if not yes("Next missed question?"):
                     break
+    if weak:
+        names = ", ".join(course["concept_short"][k] for k in weak)
+        pool = concept_pool(course, weak)
+        if yes(f"Practice your weak skills now ({names}: {len(pool)} {course['name']} questions)?", default=False):
+            run_quiz(pool, "Weak skills", course)
 
 
 def pick_bonus(course):
@@ -4944,6 +6745,8 @@ def course_menu(course):
         print(f"  5) {'REVIEW MISSED':<22} ({progress().count(course)} saved from earlier sessions)")
         print(f"  6) {'DEV MODE':<22} step through any question, and try your own Python in it")
         print(f"  7) {'PLAYGROUND':<22} step through your own code")
+        print(f"  8) {'PRACTICE BY CONCEPT':<22} drill one skill at a time ({len(course['concepts'])} skills)")
+        print(f"  9) {'CHEAT SHEETS':<22} {course['cheat_blurb']}")
         print(f"  b) Back: switch between Midterm and Final")
         print(f"  q) Quit")
         c = ask("> ").strip().lower()
@@ -4966,6 +6769,10 @@ def course_menu(course):
             dev_menu(course)
         elif c == "7":
             playground()
+        elif c == "8":
+            concept_menu(course)
+        elif c == "9":
+            cheat_menu(course)
         elif c == "b":
             return True
         elif c == "q":
@@ -5074,7 +6881,7 @@ if HAVE_TK:
         return "#%02x%02x%02x" % tuple(max(0, min(255, int(c * factor))) for c in rgb)
 
 
-    APP = {"root": None}
+    APP = {"root": None, "on_fonts": []}  # on_fonts: called after the text size changes
 
 
     def fit_geometry(win, w, h, min_w=0, min_h=0, x=20, y=20):
@@ -5118,6 +6925,8 @@ if HAVE_TK:
         if root is not None and new != old:
             ttk.Style(root).configure("Treeview", rowheight=row_height())  # taller rows for bigger text
             scale_trees(root, new / old)
+            for fn in list(APP["on_fonts"]):  # windows that lay text out in pixels (the cheat sheets)
+                fn()
 
 
     def make_tile(parent, title, subtitle, color_key, command, big=False):
@@ -5186,8 +6995,8 @@ if HAVE_TK:
                indicatorbackground=[("selected", ACCENT), ("!selected", CARD)])
         st.configure("TRadiobutton", background=BG, foreground=TEXT, indicatorbackground=CARD,
                      indicatorforeground=TEXT)
-        st.map("TRadiobutton", background=[("active", BG)],
-               indicatorbackground=[("selected", ACCENT), ("!selected", CARD)])
+        st.map("TRadiobutton", background=[("active", BG)], foreground=[("disabled", MUTED)],
+               indicatorbackground=[("disabled", BG), ("selected", ACCENT), ("!selected", CARD)])
         st.configure("TMenubutton", background=CARD, foreground=TEXT, bordercolor=LINE,
                      arrowcolor=TEXT, padding=(10, 6))
         st.map("TMenubutton", background=[("active", SEL_BG), ("disabled", BG)],
@@ -5198,6 +7007,11 @@ if HAVE_TK:
         st.configure("TSeparator", background=LINE)
         st.configure("TPanedwindow", background=BG)
         st.configure("Sash", background=LINE)
+        st.configure("TNotebook", background=BG, bordercolor=LINE, tabmargins=(2, 4, 2, 0))
+        st.configure("TNotebook.Tab", background=BG, foreground=MUTED, padding=(12, 5), font=F["bold"],
+                     bordercolor=LINE, lightcolor=BG, darkcolor=BG)
+        st.map("TNotebook.Tab", background=[("selected", CARD)], foreground=[("selected", TEXT)],
+               lightcolor=[("selected", CARD)])
 
 
     # --- coloring code (tokenize-based, so it matches Python's own idea of a keyword/string) ---
@@ -5342,6 +7156,27 @@ if HAVE_TK:
         txt.configure(state="disabled")
 
 
+    class ScrollFrame(ttk.Frame):
+        """A page that scrolls up and down when its content is taller than the window.
+        Put the content in .body"""
+
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
+            self.sb = ttk.Scrollbar(self, command=self.canvas.yview)
+            self.canvas.configure(yscrollcommand=self.sb.set)
+            self.sb.pack(side="right", fill="y")
+            self.canvas.pack(side="left", fill="both", expand=True)
+            self.body = ttk.Frame(self.canvas, padding=(24, 16))
+            self.win = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
+            self.body.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+            self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self.win, width=e.width))
+
+        def scroll(self, units):
+            if self.body.winfo_reqheight() > self.canvas.winfo_height():
+                self.canvas.yview_scroll(units, "units")
+
+
     def make_editor(parent, text="", height=None):
         """A code editor: colored as you type, Tab = 4 spaces, Enter keeps the indentation.
         Returns (frame, text_widget). text_widget.schedule() / .recolor() refresh the colors."""
@@ -5403,7 +7238,7 @@ if HAVE_TK:
         def __init__(self, parent, win):
             super().__init__(parent, text="TRY IT YOURSELF  -  run your own Python at this step", padding=6)
             self.win = win
-            self.step, self.step_no = None, 0
+            self.step, self.step_no, self.before_only = None, 0, False
             self.ns, self.have_state, self.dirty = None, False, False
             self.mode = tk.StringVar(value="after")
             self.history, self.hpos = [], 0
@@ -5411,17 +7246,19 @@ if HAVE_TK:
             top = ttk.Frame(self)
             top.pack(fill="x")
             ttk.Label(top, text="Values from:").pack(side="left")
-            ttk.Radiobutton(top, text="after the line", value="after", variable=self.mode,
-                            command=self.on_mode).pack(side="left", padx=(8, 0))
-            ttk.Radiobutton(top, text="before it", value="before", variable=self.mode,
-                            command=self.on_mode).pack(side="left", padx=8)
+            self.radios = (ttk.Radiobutton(top, text="after the line", value="after", variable=self.mode,
+                                           command=self.on_mode),
+                           ttk.Radiobutton(top, text="before it", value="before", variable=self.mode,
+                                           command=self.on_mode))
+            self.radios[0].pack(side="left", padx=(8, 0))
+            self.radios[1].pack(side="left", padx=8)
 
             self.note = tk.Label(self, text="", bg=BG, fg=MUTED, font=F["ui"], anchor="w", justify="left")
             self.note.pack(fill="x", pady=(4, 2))
-            self.bind("<Configure>", lambda e: self.note.configure(wraplength=max(240, e.width - 24)))
+            self.top_row, self.note_shown = top, True
+            self.bind("<Configure>", self._on_size)
 
             box, self.log = ro_text(self, 4, font=F["code"])
-            box.pack(fill="both", expand=True)
             lg = self.log
             lg.tag_configure("cmd", font=F["codeb"])
             lg.tag_configure("dim", foreground=MUTED)
@@ -5432,13 +7269,17 @@ if HAVE_TK:
             lg.tag_configure("chg", foreground=GOOD)
 
             row = ttk.Frame(self)
-            row.pack(fill="x", pady=(6, 0))
             ttk.Label(row, text=">>>", font=F["codeb"], foreground=ACCENT).pack(side="left", padx=(0, 6), anchor="n")
+            # (the Run button is packed first, so a narrow console squeezes the input box, not the button)
+            self.run_btn = ttk.Button(row, text="Run", style="Accent.TButton", command=self.run)
+            self.run_btn.pack(side="right", padx=(8, 0), anchor="n")
             ibox, self.input = make_editor(row, "", height=3)
             ibox.pack(side="left", fill="x", expand=True)
-            ttk.Button(row, text="Run", style="Accent.TButton", command=self.run).pack(side="left", padx=(8, 0), anchor="n")
             tools = ttk.Frame(self)
-            tools.pack(fill="x", pady=(6, 0))
+            # (packed from the bottom up: on a short window the log gives up its height, not the input box)
+            tools.pack(side="bottom", fill="x", pady=(6, 0))
+            row.pack(side="bottom", fill="x", pady=(6, 0))
+            box.pack(fill="both", expand=True)
             self.ideas_btn = ttk.Menubutton(tools, text="Ideas to try  v")
             self.menu = tk.Menu(self.ideas_btn, tearoff=0, font=F["code"], bg=CARD, fg=TEXT,
                                 activebackground=ACCENT, activeforeground="#fefefe", bd=1, relief="solid")
@@ -5455,14 +7296,31 @@ if HAVE_TK:
             self.reset(note=False)
 
         # --- state -------------------------------------------------------------
-        def set_step(self, step, k):
+        def set_step(self, step, k, before_only=False):
+            """before_only: predict-first is waiting for a guess, so use the values from BEFORE the line."""
             moved = self.dirty
-            self.step, self.step_no = step, k + 1
+            self.step, self.step_no, self.before_only = step, k + 1, before_only
             self.reset(note=False)
             if moved:
                 self._say(f"-- moved to step {self.step_no}: the console now uses THAT step's variables; "
                         f"anything you defined here is gone --\n\n", "dim")
             self._build_ideas()
+
+        def _on_size(self, e):
+            """Wrap the note to the console's width. When the console is short the note steps aside, so the
+            log keeps a few lines (every result in the log still says which step's values it used)."""
+            if e.widget is not self:
+                return
+            self.note.configure(wraplength=max(240, e.width - 24))
+            note_h = self.note.winfo_reqheight() + 6
+            others = self.winfo_reqheight() - self.log.winfo_reqheight() - (note_h if self.note_shown else 0)
+            roomy = e.height >= others + note_h + 4 * F["code"].metrics("linespace")
+            if roomy != self.note_shown:
+                self.note_shown = roomy
+                if roomy:
+                    self.note.pack(fill="x", pady=(4, 2), after=self.top_row)
+                else:
+                    self.note.pack_forget()
 
         def note_rerun(self):
             if self.dirty:
@@ -5475,7 +7333,8 @@ if HAVE_TK:
         def reset(self, note=True):
             state = None
             if self.step is not None:
-                state = self.step["state0"] if self.mode.get() == "before" else self.step["state"]
+                before = self.before_only or self.mode.get() == "before"
+                state = self.step["state0"] if before else self.step["state"]
             self.have_state = bool(state and state[0] is not None)
             self.ns = t.build_namespace(state)
             self.dirty = False
@@ -5484,11 +7343,16 @@ if HAVE_TK:
                 self._say("-- variables reset to this step's values --\n\n", "dim")
 
         def _update_note(self):
+            for rb in self.radios:  # while predict-first waits for a guess there is no "after" to pick
+                rb.state(["disabled"] if self.before_only else ["!disabled"])
             if self.step is None:
                 text = "There are no program steps to inspect, but you can still try any Python here."
             elif not self.have_state:
                 text = ("No variable data was recorded for this step (the program was too big), "
                         "so the console starts empty.")
+            elif self.before_only:
+                text = (f"Step {self.step_no}: PREDICT FIRST is on, so this console uses the variables from "
+                        f"BEFORE line {self.step['line']} ran. Test your guess here, then click Reveal.")
             else:
                 when = "BEFORE" if self.mode.get() == "before" else "AFTER"
                 same = (self.mode.get() == "after")
@@ -5617,7 +7481,8 @@ if HAVE_TK:
             lines = src.strip("\n").split("\n")
             where = ""
             if self.step is not None and self.have_state:
-                where = f"      [step {self.step_no}, {self.mode.get()} line {self.step['line']}]"
+                when = "before" if self.before_only else self.mode.get()
+                where = f"      [step {self.step_no}, {when} line {self.step['line']}]"
             self._say(">>> " + lines[0], "cmd")
             self._say(where + "\n", "dim")
             for extra in lines[1:]:
@@ -5694,10 +7559,16 @@ if HAVE_TK:
             self.steps, self.output, self.error = [], "", None
             self._scale_lock = False
             self.playing = False
+            self.hist, self.fid_label, self.module_fid = {}, {}, None
+            self.revealed = set()  # predict-first: the steps whose result has been shown
+            self.predict = tk.BooleanVar(value=False)
             self.title("Dev Mode  -  " + heading)
-            fit_geometry(self, 1320, 900, 900, 600)
+            # (a little taller minimum than before: the call stack and the table tabs need the room)
+            fit_geometry(self, 1320, 900, 900, 700)
             self.configure(bg=BG)
             self._build(heading)
+            self.predict.trace_add("write", self._on_predict)
+            self.bind("<F3>", lambda e: self.open_cheat())
             self.bind("<Right>", lambda e: self._key(self.next))
             self.bind("<space>", lambda e: self._key(self.next))
             self.bind("<Return>", lambda e: self._key(self.next))
@@ -5722,14 +7593,18 @@ if HAVE_TK:
             ttk.Button(top, text="Edit the code & re-run", command=self.open_editor).pack(side="right", padx=8)
             if self.q:
                 ttk.Button(top, text="Show answer", command=self.show_answer).pack(side="right")
+            ttk.Button(top, text="Cheat sheets  (F3)", command=self.open_cheat).pack(side="right", padx=8)
             head = tk.Label(top, text=heading, font=F["h2"], bg=BG, fg=HEAD, anchor="w", justify="left",
-                            wraplength=560)
+                            wraplength=400)
             head.pack(side="left", fill="x", expand=True)
-            top.bind("<Configure>", lambda e: head.configure(wraplength=max(260, e.width - 560)))
+            head.bind("<Configure>", lambda e: head.configure(wraplength=max(200, e.width - 8)))
 
-            ttk.Label(self, text="Keys:  Right / Space = next step    Left = back    Esc = close        "
-                                 "Use the TRY IT YOURSELF box (bottom right) to test your own Python at any step.",
-                      foreground=MUTED).pack(anchor="w", padx=14)
+            hint = ttk.Frame(self, padding=(14, 0, 14, 2))
+            hint.pack(fill="x")
+            ttk.Label(hint, text="Keys:  Right / Space = next    Left = back    Esc = close",
+                      foreground=MUTED).pack(side="left")
+            ttk.Checkbutton(hint, text="Predict first  (hide what each line does until I click Reveal)",
+                            variable=self.predict, takefocus=False).pack(side="right")
             if self.uses_input:
                 row = ttk.Frame(self, padding=(14, 2, 14, 6))
                 row.pack(fill="x")
@@ -5779,35 +7654,60 @@ if HAVE_TK:
             main.add(right, weight=3)
 
             top_r = ttk.Frame(right)
-            right.add(top_r, weight=2)  # (weights: extra height goes mostly to the console)
+            # weights: the tables have the most rows to spare, so on a short window they give up the most
+            # height (and the console keeps its log); on a tall one they get the most extra rows
+            right.add(top_r, weight=2)
             self.title_lbl = tk.Label(top_r, text="", font=F["h2"], bg=BG, fg=TEXT, anchor="w", justify="left", wraplength=640)
-            self.title_lbl.pack(fill="x", pady=(0, 6))
-            top_r.bind("<Configure>", lambda e: self.title_lbl.configure(wraplength=max(300, e.width - 20)))
+            self.title_lbl.pack(fill="x")
+            self.stack_lbl = tk.Label(top_r, text="", font=F["ui"], bg=BG, fg=MUTED, anchor="w", justify="left",
+                                      wraplength=640)
+            self.stack_lbl.pack(fill="x", pady=(0, 6))
+            top_r.bind("<Configure>", lambda e: (self.title_lbl.configure(wraplength=max(300, e.width - 20)),
+                                                 self.stack_lbl.configure(wraplength=max(300, e.width - 20))))
             ebox, self.explain = ro_text(top_r, 4, width=40)
             self.explain.tag_configure("h", font=F["bold"], spacing1=6)
             self.explain.tag_configure("code", font=F["code"])
             self.explain.tag_configure("ok", foreground=GOOD, font=F["bold"])
             self.explain.tag_configure("bad", foreground=BAD, font=F["bold"])
             self.explain.tag_configure("dim", foreground=MUTED)
+            self.explain.tag_configure("note", foreground=SYN_COMMENT, lmargin1=40, lmargin2=60)
             ebox.pack(fill="both", expand=True)
 
             mid_r = ttk.Frame(right)
-            right.add(mid_r, weight=1)
-            self.vars_frame = ttk.LabelFrame(mid_r, text="Variables now", padding=4)
-            self.vars_frame.pack(fill="both", expand=True, pady=(6, 0))
-            self.tree = self._make_tree(self.vars_frame, height=3)
-            self.glob_frame = ttk.LabelFrame(mid_r, text="Global (main program) variables", padding=4)
+            right.add(mid_r, weight=4)
+            self.vnb = ttk.Notebook(mid_r)
+            self.vnb.pack(fill="both", expand=True, pady=(6, 0))
+            vpage = ttk.Frame(self.vnb, padding=(4, 2))
+            self.vnb.add(vpage, text="Variables")
+            self.vpage, self.glob_shown, self.table_mode = vpage, False, None
+            self.vars_frame = ttk.LabelFrame(vpage, text="Variables now", padding=4)
+            self.tree = self._make_tree(self.vars_frame, height=6)
+            # (only shown inside a function - _place_tables puts it beside or below the locals)
+            self.glob_frame = ttk.LabelFrame(vpage, text="Global (main program) variables", padding=4)
             self.glob_tree = self._make_tree(self.glob_frame, height=2)
+            vpage.bind("<Configure>", lambda e: self._place_tables())
+            self._place_tables()
+            hpage = ttk.Frame(self.vnb, padding=(4, 2))
+            self.vnb.add(hpage, text="History of each variable")
+            hbox, self.hist_txt = ro_text(hpage, 3, width=40)
+            self.hist_txt.tag_configure("var", font=F["codeb"])
+            self.hist_txt.tag_configure("dim", foreground=MUTED)
+            self.hist_txt.tag_configure("code", font=F["code"], lmargin1=24, lmargin2=24)
+            self.hist_txt.tag_configure("chg", background=CHG_BG)
+            hbox.pack(fill="both", expand=True)
 
             bot_r = ttk.Frame(right)
-            right.add(bot_r, weight=5)
+            right.add(bot_r, weight=2)
             self.try_panel = TryPanel(bot_r, self)
             self.try_panel.pack(fill="both", expand=True, pady=(6, 0))
 
         def _make_tree(self, parent, height=4):
-            tree = ttk.Treeview(parent, columns=("name", "value", "type"), show="headings", height=height)
+            tree = ttk.Treeview(parent, columns=("name", "value", "type", "set"), show="headings", height=height)
+            sb = ttk.Scrollbar(parent, command=tree.yview)  # (so it is clear when there are more rows below)
+            tree.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
             for col, w, txt, stretch in (("name", 90, "Name", False), ("value", 200, "Value", True),
-                                         ("type", 95, "Type", False)):
+                                         ("type", 95, "Type", False), ("set", 100, "Last set", False)):
                 w = dpx(tree, w)
                 tree.heading(col, text=txt, anchor="w")
                 tree.column(col, width=w, minwidth=w if not stretch else dpx(tree, 60), anchor="w", stretch=stretch)
@@ -5815,6 +7715,29 @@ if HAVE_TK:
             tree.pack(fill="both", expand=True)
             tree.bind("<Double-1>", lambda e, tr=tree: self._paste_var(tr, e))
             return tree
+
+        def _place_tables(self):
+            """Local and global variables: next to each other (each table keeps the full height), unless the
+            page is narrow AND tall enough to stack them with the globals in a short table underneath."""
+            page = self.vpage
+            wide = self.glob_shown and (page.winfo_width() >= dpx(page, 660) or page.winfo_height() < dpx(page, 210))
+            mode = (self.glob_shown, wide)
+            if mode == self.table_mode:
+                return
+            self.table_mode = mode
+            share = "tables" if wide else ""  # side by side: always 3 : 2, whatever the tables ask for
+            page.columnconfigure(0, weight=3, uniform=share)
+            page.columnconfigure(1, weight=2 if wide else 0, uniform=share)
+            page.rowconfigure(0, weight=1)
+            self.vars_frame.grid(row=0, column=0, sticky="nsew")
+            if not self.glob_shown:
+                self.glob_frame.grid_remove()
+            elif wide:
+                self.glob_tree.configure(displaycolumns=("name", "value"))
+                self.glob_frame.grid(row=0, column=1, sticky="nsew", padx=(8, 0), pady=0)
+            else:
+                self.glob_tree.configure(displaycolumns="#all")
+                self.glob_frame.grid(row=1, column=0, sticky="nsew", padx=0, pady=(8, 0))
 
         def _paste_var(self, tree, event):
             row = tree.identify_row(event.y)
@@ -5836,6 +7759,8 @@ if HAVE_TK:
             for s in self.steps:
                 acc += s["out"]
                 self.cum.append(acc)
+            self.revealed = set()
+            self._build_history()
             self.code.configure(state="normal")
             self.code.delete("1.0", "end")
             for n, line in enumerate(self.src.split("\n"), 1):
@@ -5851,11 +7776,74 @@ if HAVE_TK:
             else:
                 self.render()
 
+        def _build_history(self):
+            """For every variable: [(step index, value, type, what set it)], one entry per change."""
+            self.hist, self.fid_label, self.module_fid = {}, {}, None
+            prev, order = {}, []
+            for idx, s in enumerate(self.steps):
+                if s.get("cut"):
+                    continue
+                fid = s.get("fid")
+                if fid not in self.fid_label:
+                    self.fid_label[fid] = s["func"]
+                    order.append(fid)
+                if s["func"] == "<module>" and self.module_fid is None:
+                    self.module_fid = fid
+                what = "passed in" if s["kind"] == "call" else f"line {s['line']}"
+                for name, (r, tp) in s["vars"].items():
+                    if prev.get((fid, name)) != (r, tp):
+                        self.hist.setdefault((fid, name), []).append((idx, r, tp, what))
+                        prev[(fid, name)] = (r, tp)
+            counts, seen = {}, {}
+            for fid in order:
+                counts[self.fid_label[fid]] = counts.get(self.fid_label[fid], 0) + 1
+            for fid in order:
+                fn = self.fid_label[fid]
+                if fn == "<module>":
+                    self.fid_label[fid] = "the main program"
+                elif counts[fn] > 1:
+                    seen[fn] = seen.get(fn, 0) + 1
+                    self.fid_label[fid] = f"{fn}(), call {seen[fn]}"
+                else:
+                    self.fid_label[fid] = f"{fn}()"
+
+        def last_set(self, fid, name, k):
+            """What gave this variable the value it has at step k ('line 4', 'passed in')."""
+            best = ""
+            for idx, r, tp, what in self.hist.get((fid, name), ()):
+                if idx > k:
+                    break
+                best = what
+            return best
+
+        def _fill_history(self, k):
+            txt = self.hist_txt
+            txt.configure(state="normal")
+            txt.delete("1.0", "end")
+            for (fid, name), entries in self.hist.items():
+                shown = [(idx, r, what) for idx, r, tp, what in entries if idx <= k]
+                if not shown:
+                    continue
+                changed = shown[-1][0] == k
+                txt.insert("end", name, ("var", "chg") if changed else ("var",))
+                txt.insert("end", f"     in {self.fid_label.get(fid, '')}"
+                                  + ("     <- changed on this step" if changed else "") + "\n", "dim")
+                earlier = len(shown) - 12
+                line = "   ->   ".join(f"{r}  ({what})" for idx, r, what in shown[-12:])
+                if earlier > 0:
+                    line = f"... {earlier} earlier values ...   ->   " + line
+                txt.insert("end", line + "\n", "code")
+            if not txt.get("1.0", "end-1c"):
+                txt.insert("end", "No variable has a value yet.", "dim")
+            txt.configure(state="disabled")
+
         def _render_empty(self):
             self.title_lbl.configure(text="No steps - no line of this code actually runs", fg=MUTED)
+            self.stack_lbl.configure(text="")
             msg = self.error or "(it is all comments, so Python does nothing)"
             set_text(self.explain, msg, "bad" if self.error else "dim")
             set_text(self.out, self.output or "(nothing printed)")
+            set_text(self.hist_txt, "")
             self.counter.configure(text="0 / 0")
             for tr in (self.tree, self.glob_tree):
                 tr.delete(*tr.get_children())
@@ -5880,8 +7868,21 @@ if HAVE_TK:
             self.k = max(0, min(len(self.steps) - 1, k))
             self.render()
 
+        def _predicting(self):
+            """Predict-first is on, and the line of the step on screen has not been revealed yet."""
+            return (bool(self.steps) and self.predict.get() and self.k not in self.revealed
+                    and self.steps[self.k]["kind"] in t.PREDICT_KINDS)
+
+        def _on_predict(self, *_):
+            self.focus_set()
+            if self.steps:
+                self.render()
+
         def next(self):
-            if self.steps and self.k < len(self.steps) - 1:
+            if self._predicting():
+                self.revealed.add(self.k)  # the first click shows what the line did
+                self.render()
+            elif self.steps and self.k < len(self.steps) - 1:
                 self.go(self.k + 1)
             else:
                 self.playing = False
@@ -5906,7 +7907,7 @@ if HAVE_TK:
             if self.playing and self.winfo_exists():
                 self.next()
                 if self.playing:
-                    self.after(900, self._tick)
+                    self.after(1400 if self.predict.get() else 900, self._tick)
 
         # --- helpers used by the Try-it panel ----------------------------------
         def ask_input(self, prompt=""):
@@ -5919,16 +7920,23 @@ if HAVE_TK:
         def open_editor(self):
             EditDialog(self)
 
+        def open_cheat(self):
+            """The cheat sheet that fits this question (of the exam the question belongs to)."""
+            course = t.COURSES.get((self.q or {}).get("course"))
+            self.app.open_cheat(t.cheat_tab_for(self.q), course)
+
         # --- drawing -----------------------------------------------------------
         def render(self):
             s, k, n = self.steps[self.k], self.k, len(self.steps)
+            predicting = self._predicting()
             self._scale_lock = True
             self.scale.set(k)
             self._scale_lock = False
             self.counter.configure(text=f"Step {k + 1} / {n}")
+            self.btn_next.configure(text="Reveal  >" if predicting else "Next step  >")
             self.btn_prev.state(["!disabled"] if k > 0 else ["disabled"])
             self.btn_first.state(["!disabled"] if k > 0 else ["disabled"])
-            self.btn_next.state(["!disabled"] if k < n - 1 else ["disabled"])
+            self.btn_next.state(["!disabled"] if (k < n - 1 or predicting) else ["disabled"])
             self.btn_last.state(["!disabled"] if k < n - 1 else ["disabled"])
 
             self.code.configure(state="normal")
@@ -5938,12 +7946,54 @@ if HAVE_TK:
             self.code.see(f"{s['line']}.0")
 
             place = "" if s["func"] == "<module>" else f"   [inside {s['func']}()]"
-            bad = "error" in s["title"] or "because of the error" in s["title"]
-            self.title_lbl.configure(text=s["title"] + place, fg=BAD if bad else TEXT)
+            if predicting:
+                self.title_lbl.configure(text=f"Step {k + 1}:  PREDICT - what will line {s['line']} do?{place}",
+                                         fg=ACCENT)
+            else:
+                bad = "error" in s["title"] or "because of the error" in s["title"]
+                self.title_lbl.configure(text=s["title"] + place, fg=BAD if bad else TEXT)
+            stack = s.get("stack") or ()
+            self.stack_lbl.configure(text="Call stack:   " + "   ->   ".join(stack) if stack else "")
 
             ex = self.explain
             ex.configure(state="normal")
             ex.delete("1.0", "end")
+            if predicting:
+                ex.insert("end", t.PREDICT_ASK[0] + "\n", "h")
+                ex.insert("end", "\n".join(t.PREDICT_ASK[1:]) + "\n\n")
+                ex.insert("end", "The tables, the output and the TRY IT YOURSELF console all show the values from "
+                                 "BEFORE this line runs. Click Reveal (or press Space) to see what it did.", "dim")
+            else:
+                self._explain_step(ex, s)
+            ex.configure(state="disabled")
+
+            fid = s.get("fid")
+            if predicting:  # everything on screen is from before the line
+                snap, prev, glob, upto = t.vars_before(self.steps, k), None, t.globals_before(self.steps, k), k - 1
+            else:
+                snap, prev, glob, upto = s["vars"], t.vars_before(self.steps, k), s.get("globals"), k
+            self._fill(self.tree, snap, prev, fid, upto)
+            when = "  BEFORE this line" if predicting else ""
+            self.vars_frame.configure(text=("Variables BEFORE this line" if predicting else "Variables now")
+                                      if s["func"] == "<module>" else f"Local variables in {s['func']}(){when}")
+            self.glob_shown = glob is not None
+            self._place_tables()
+            if self.glob_shown:
+                self._fill(self.glob_tree, glob, None, self.module_fid, upto)
+            self._fill_history(upto)
+
+            out = (self.cum[k - 1] if k > 0 else "") if predicting else self.cum[k]
+            self.out.configure(state="normal")
+            self.out.delete("1.0", "end")
+            self.out.insert("end", out if out else "(nothing printed yet)")
+            if k == n - 1 and self.error and not predicting:
+                self.out.insert("end", f"\n[program crashed: {self.error}]", "err")
+            self.out.configure(state="disabled")
+            self.out.see("end")
+
+            self.try_panel.set_step(s, k, before_only=predicting)
+
+        def _explain_step(self, ex, s):
             c = s["cond"]
             if c:
                 ex.insert("end", "Condition:  ", "h")
@@ -5961,10 +8011,20 @@ if HAVE_TK:
                           "ok" if ok else "bad")
             if s.get("note"):
                 ex.insert("end", s["note"] + "\n")
+            ca = s.get("callargs")
+            passed = bool(ca and ca["rows"])
+            if passed:
+                ex.insert("end", "Values passed in", "h")
+                ex.insert("end", f"   by the call  {ca['call']}\n" if ca["call"] else "\n", "code")
+                for text, tag in t.callargs_lines(ca):
+                    ex.insert("end", text + "\n", tag)
             if s.get("evals"):
                 ex.insert("end", "Worked out (inside first, using the values from before this line):\n", "h")
                 for seg, val, is_err in s["evals"]:
+                    val, why = t.split_note(val)
                     ex.insert("end", f"    {seg}  ->  {val}\n", "bad" if is_err else "code")
+                    if why:
+                        ex.insert("end", f"<- {why}\n", "note")
             if s["changes"]:
                 ex.insert("end", "Changed:\n", "h")
                 for ch in s["changes"]:
@@ -5976,44 +8036,184 @@ if HAVE_TK:
             if s.get("hint"):
                 ex.insert("end", "What this error means:\n", "h")
                 ex.insert("end", "    " + s["hint"] + "\n")
-            if not (c or s.get("evals") or s["changes"] or s["out"] or s.get("hint") or s.get("note")):
+            if not (c or passed or s.get("evals") or s["changes"] or s["out"] or s.get("hint") or s.get("note")):
                 ex.insert("end", "Nothing changes on this step.", "dim")
-            ex.configure(state="disabled")
 
-            prev = {}
-            if k > 0 and self.steps[k - 1]["func"] == s["func"]:
-                prev = self.steps[k - 1]["vars"]
-            self._fill(self.tree, s["vars"], prev)
-            self.vars_frame.configure(text="Variables now" if s["func"] == "<module>"
-                                      else f"Local variables in {s['func']}()")
-            if s.get("globals") is not None:
-                self.glob_frame.pack(fill="both", expand=True, pady=(8, 0))
-                self._fill(self.glob_tree, s["globals"], None)
-            else:
-                self.glob_frame.pack_forget()
-
-            out = self.cum[k]
-            self.out.configure(state="normal")
-            self.out.delete("1.0", "end")
-            self.out.insert("end", out if out else "(nothing printed yet)")
-            if k == n - 1 and self.error:
-                self.out.insert("end", f"\n[program crashed: {self.error}]", "err")
-            self.out.configure(state="disabled")
-            self.out.see("end")
-
-            self.try_panel.set_step(s, k)
-
-        @staticmethod
-        def _fill(tree, snap, prev):
+        def _fill(self, tree, snap, prev, fid, k):
+            """prev: the values to compare with (changed rows are highlighted); None = highlight nothing."""
             tree.delete(*tree.get_children())
             for name, (r, tp) in snap.items():
                 changed = prev is not None and prev.get(name) != (r, tp)
-                tree.insert("", "end", values=(name, r, tp), tags=("chg",) if changed else ())
+                tree.insert("", "end", values=(name, r, tp, self.last_set(fid, name, k)),
+                            tags=("chg",) if changed else ())
 
         def show_answer(self):
             q = self.q
             ans = "  /  ".join(a.replace("\n", " | ") for a in q["answer"])
             messagebox.showinfo("Answer", f"Correct answer:\n{ans}\n\nWhy:\n{q['why']}", parent=self)
+
+
+    # ===========================================================================
+    # CHEAT SHEETS (every result shown is worked out by Python when the window opens)
+    # ===========================================================================
+    class CheatSheet(tk.Toplevel):
+        """The cheat sheets of ONE exam."""
+        # (lists, dicts, objects... stay in the plain text color, so green always means bool)
+        TYPE_COLORS = {"int": "SYN_NUM", "float": "SYN_KWOP", "str": "SYN_STR", "bool": "SYN_KW",
+                       "NoneType": "MUTED"}
+
+        def __init__(self, app, course, tab=None):
+            super().__init__(app.root)
+            self.app, self.course = app, course
+            self.title(f"Cheat sheets  -  {course['name']}")
+            fit_geometry(self, 1200, 840, 960, 520, x=80, y=50)
+            self.configure(bg=BG)
+            top = ttk.Frame(self, padding=(14, 10, 14, 4))
+            top.pack(fill="x")
+            ttk.Label(top, text=f"Cheat sheets  -  {course['name']}", font=F["h2"],
+                      foreground=HEAD).pack(side="left")
+            app.theme_button(top).pack(side="right", padx=(8, 0))
+            ttk.Button(top, text="A+", width=3, command=lambda: resize_fonts(1)).pack(side="right", padx=2)
+            ttk.Button(top, text="A-", width=3, command=lambda: resize_fonts(-1)).pack(side="right", padx=2)
+            blurb = tk.Label(self, bg=BG, fg=MUTED, font=F["ui"], anchor="w", justify="left", wraplength=1000,
+                             text="Every result in these tables was computed by Python just now, so it can't be "
+                                  "wrong. Colors show the TYPE:  blue = int,  purple = float,  red = str,  "
+                                  "green = bool.")
+            blurb.pack(fill="x", padx=14)
+            blurb.bind("<Configure>", lambda e: blurb.configure(wraplength=max(300, e.width - 8)))
+
+            bar = ttk.Frame(self, padding=(14, 8))
+            bar.pack(side="bottom", fill="x")
+            ttk.Label(bar, text="Try it:", font=F["bold"]).pack(side="left")
+            self.entry = ttk.Entry(bar, font=F["code"], width=32)
+            self.entry.pack(side="left", padx=8)
+            self.entry.insert(0, course["cheat_try"])
+            self.entry.bind("<Return>", lambda e: self.run_try())
+            ttk.Button(bar, text="Evaluate", style="Accent.TButton", command=self.run_try).pack(side="left")
+            self.result = tk.Label(bar, text="", font=F["code"], bg=BG, fg=MUTED, anchor="w", justify="left",
+                                   wraplength=520)
+            self.result.pack(side="left", padx=14, fill="x", expand=True)
+            self.result.bind("<Configure>", lambda e: self.result.configure(wraplength=max(200, e.width - 8)))
+
+            self.nb = ttk.Notebook(self)
+            self.nb.pack(fill="both", expand=True, padx=14, pady=8)
+            self.pages, self.order, self.boxes = {}, [], {}
+            for tab_def in course["cheat_tabs"]:
+                box, txt = ro_text(self.nb, 20, font=F["ui"], wrap="word")
+                self.nb.add(box, text=tab_def.get("tab", tab_def["title"]))
+                self.pages[tab_def["key"]] = txt
+                self.order.append(tab_def["key"])
+                txt.tag_configure("h", font=F["h2"], foreground=HEAD, spacing1=16, spacing3=4)
+                txt.tag_configure("colhead", font=F["bold"], foreground=MUTED, underline=True)
+                txt.tag_configure("code", font=F["code"])
+                txt.tag_configure("note", font=F["ui"])
+                txt.tag_configure("t_err", font=F["codeb"], foreground=BAD)
+                txt.tag_configure("t_other", font=F["codeb"], foreground=TEXT)
+                txt.tag_configure("t_none", font=F["code"], foreground=MUTED)
+                for ty, color in self.TYPE_COLORS.items():
+                    txt.tag_configure("t_" + ty, font=F["codeb"], foreground=globals()[color])
+            self.render_all()
+            self.run_try()
+            if tab:
+                self.select_tab(tab)
+            APP["on_fonts"].append(self.render_all)  # the columns are laid out in pixels
+            self.bind("<Destroy>", self._on_destroy)
+            self.bind("<Escape>", lambda e: self.destroy())
+            self.bind("<F3>", lambda e: self.destroy())
+            self.bind("<Control-equal>", lambda e: resize_fonts(1))
+            self.bind("<Control-minus>", lambda e: resize_fonts(-1))
+            self.lift()
+            self.focus_force()
+
+        def _on_destroy(self, e):
+            if e.widget is self and self.render_all in APP["on_fonts"]:
+                APP["on_fonts"].remove(self.render_all)
+
+        def select_tab(self, key):
+            if key in self.order:
+                self.nb.select(self.order.index(key))
+
+        def render_all(self):
+            for tab_def in self.course["cheat_tabs"]:
+                self._fill(tab_def)
+
+        def _code_box(self, txt, code_text):
+            """The setup code of a block, shown inside the page with the usual code colors."""
+            lines = code_text.split("\n")
+            box = tk.Text(txt, height=len(lines), width=max(len(x) for x in lines) + 2, font=F["code"], bg=BG,
+                          fg=TEXT, relief="solid", bd=1, highlightthickness=0, padx=8, pady=4, wrap="none",
+                          cursor="arrow")
+            code_tags(box)
+            box.insert("1.0", code_text)
+            highlight(box, code_text, 0)
+            box.configure(state="disabled")
+            # the wheel over the code scrolls the page it sits in
+            box.bind("<MouseWheel>", lambda e: (txt.yview_scroll(-3 if e.delta > 0 else 3, "units"), "break")[1])
+            txt.window_create("end", window=box, padx=8, pady=4)
+            return box
+
+        def _fill(self, tab_def):
+            txt = self.pages[tab_def["key"]]
+            for old in self.boxes.pop(tab_def["key"], []):
+                try:
+                    old.destroy()
+                except tk.TclError:
+                    pass
+            made = self.boxes[tab_def["key"]] = []
+            cw = F["code"].measure("0")
+            txt.configure(state="normal")
+            txt.delete("1.0", "end")
+            for bi, block in enumerate(tab_def["blocks"]):
+                txt.insert("end", block["heading"] + "\n", "h")
+                tabtag = f"tabs{bi}"
+                if block["kind"] == "live":
+                    if block.get("setup"):
+                        txt.insert("end", "With this code already run:\n", "note")
+                        made.append(self._code_box(txt, t.code(block["setup"])))
+                        txt.insert("end", "\n")
+                    rows = t.cheat_rows(block)
+                    shown = [err.split(":")[0] if err else (rep if ty else "(statement)")
+                             for expr, note, rep, ty, err in rows]
+                    w1 = min(46, max(len(r[0]) for r in rows) + 3)
+                    w2 = min(48, max(len(x) for x in shown) + 3)
+                    x1, x2, x3 = cw * w1, cw * (w1 + w2), cw * (w1 + w2 + 11)
+                    txt.tag_configure(tabtag, tabs=(x1, x2, x3), lmargin1=8, lmargin2=x3 + 8)
+                    txt.insert("end", "Expression\tResult\tType\tWhy\n", ("colhead", tabtag))
+                    for (expr, note, rep, ty, err), cell in zip(rows, shown):
+                        ctag = ("t_err" if err else "t_none" if not ty
+                                else "t_" + ty if ty in self.TYPE_COLORS else "t_other")
+                        txt.insert("end", expr, ("code", tabtag))
+                        txt.insert("end", "\t", tabtag)
+                        txt.insert("end", cell if len(cell) <= 46 else cell[:43] + "...", (ctag, tabtag))
+                        txt.insert("end", "\t", tabtag)
+                        txt.insert("end", "error" if err else ty, (ctag, tabtag))
+                        txt.insert("end", "\t", tabtag)
+                        txt.insert("end", note + "\n", ("note", tabtag))
+                else:
+                    stops, acc = [], 0
+                    for w in block["widths"]:
+                        acc += w
+                        stops.append(cw * acc)
+                    txt.tag_configure(tabtag, tabs=tuple(stops), lmargin1=8,
+                                      lmargin2=(stops[-1] if stops else 0) + 8)
+                    txt.insert("end", "\t".join(block["cols"]) + "\n", ("colhead", tabtag))
+                    for row in block["rows"]:
+                        txt.insert("end", row[0], ("code", tabtag))
+                        for cell in row[1:]:
+                            txt.insert("end", "\t", tabtag)
+                            txt.insert("end", cell, ("note", tabtag))
+                        txt.insert("end", "\n", tabtag)
+            txt.configure(state="disabled")
+
+        def run_try(self):
+            rep, ty, err = t.eval_expr(self.entry.get())
+            if err:
+                self.result.configure(text=err, fg=BAD)
+            elif not ty:
+                self.result.configure(text="type an expression, e.g.   " + self.course["cheat_try"], fg=MUTED)
+            else:
+                color = globals()[self.TYPE_COLORS[ty]] if ty in self.TYPE_COLORS else TEXT
+                self.result.configure(text=f"{rep}      ({ty})", fg=color)
 
 
     # ===========================================================================
@@ -6038,6 +8238,10 @@ if HAVE_TK:
             self.mode = "home"
             self.frame = None
             self.wrap_labels = []
+            self.card_labels = []   # the answer cards of the question on screen (they re-wrap on resize)
+            self.scroller = None    # the scrolling page, on screens that have one
+            self.cheat = None       # the cheat-sheet window, while it is open
+            self.concept_stats = {}  # this quiz: {skill: [right, total]}
             self.shuffle_q = tk.BooleanVar(value=True)
             self.shuffle_c = tk.BooleanVar(value=True)
             self.bonus_n = tk.IntVar(value=0)
@@ -6045,6 +8249,9 @@ if HAVE_TK:
             self.super_n = tk.IntVar(value=0)
             self.root.bind("<Key>", self._on_key)
             self.root.bind("<F2>", lambda e: self.open_dev())
+            self.root.bind("<F3>", lambda e: self.open_cheat(t.cheat_tab_for(self.current_q())
+                                                             if self.mode == "quiz" else None))
+            self.root.bind_all("<MouseWheel>", self._wheel)
             self.root.bind("<Control-equal>", lambda e: resize_fonts(1))
             self.root.bind("<Control-minus>", lambda e: resize_fonts(-1))
             self.root.bind("<Configure>", self._on_resize)
@@ -6074,7 +8281,32 @@ if HAVE_TK:
                 self.frame.destroy()
             self.frame = ttk.Frame(self.root, padding=(24, 16))
             self.frame.pack(fill="both", expand=True)
-            self.wrap_labels = []
+            self.wrap_labels, self.card_labels, self.scroller = [], [], None
+
+        def scroll_page(self):
+            """Make the screen being built scroll (for screens that can outgrow the window).
+            Returns the frame to put the content in."""
+            self.frame.configure(padding=0)
+            self.scroller = ScrollFrame(self.frame)
+            self.scroller.pack(fill="both", expand=True)
+            return self.scroller.body
+
+        def _wheel(self, e):
+            sc = self.scroller
+            if sc is None or not sc.winfo_exists():
+                return
+            try:
+                w = self.root.winfo_containing(e.x_root, e.y_root)
+            except (KeyError, tk.TclError):
+                return
+            if w is None or not str(w).startswith(str(sc)):
+                return
+            if isinstance(w, (tk.Text, ttk.Treeview)) and tuple(w.yview()) != (0.0, 1.0):
+                return  # that box has content of its own to scroll
+            sc.scroll(-1 if e.delta > 0 else 1)
+
+        def _section(self, parent, title):
+            ttk.Label(parent, text=title, foreground=MUTED, font=F["bold"]).pack(anchor="w", pady=(12, 0))
 
         def wlabel(self, parent, text, font=None, fg=None, bg=None, **kw):
             lbl = tk.Label(parent, text=text, font=font or F["ui"], fg=fg or TEXT, bg=bg or BG,
@@ -6085,17 +8317,21 @@ if HAVE_TK:
 
         def _on_resize(self, e):
             if e.widget is self.root:
-                for lbl in self.wrap_labels:
-                    try:
-                        lbl.configure(wraplength=max(300, e.width - 90))
-                    except tk.TclError:
-                        pass
+                for lbls, margin in ((self.wrap_labels, 90), (self.card_labels, 190)):
+                    for lbl in lbls:
+                        try:
+                            lbl.configure(wraplength=max(300, e.width - margin))
+                        except tk.TclError:
+                            pass
 
         def _typing(self):
             return isinstance(self.root.focus_get(), (tk.Text, tk.Entry, ttk.Entry, tk.Spinbox, ttk.Spinbox))
 
         def _on_key(self, e):
             if self.mode != "quiz" or self._typing():
+                return
+            if e.keysym in ("Next", "Prior", "Down", "Up") and self.scroller is not None:
+                self.scroller.scroll({"Next": 8, "Prior": -8, "Down": 2, "Up": -2}[e.keysym])
                 return
             ch = e.char.upper()
             if not self.answered and ch and ch in t.LETTERS[:len(self.cur_choices)]:
@@ -6107,6 +8343,8 @@ if HAVE_TK:
         def show_start(self):
             self.mode = "start"
             self.course = None
+            if self.cheat is not None and self.cheat.winfo_exists():
+                self.cheat.destroy()  # the cheat sheets belong to ONE exam
             self.root.title("IS 4485 - Python Study Tool")
             self.clear()
             f = self.frame
@@ -6179,7 +8417,7 @@ if HAVE_TK:
 
             grid = ttk.Frame(f)
             grid.pack(fill="x", pady=12)
-            for c in range(2):
+            for c in range(3):
                 grid.columnconfigure(c, weight=1, uniform="a")
             saved = t.progress().count(course)
             items = [
@@ -6190,20 +8428,70 @@ if HAVE_TK:
                 ("Review missed questions",
                  f"{saved} saved from earlier sessions" if saved else "none saved yet - miss one and it lands here",
                  self.start_review),
+                ("Practice by concept", f"{len(course['concepts'])} skills - drill one at a time",
+                 self.show_concepts),
                 ("Dev Mode browser", "step through any question + try your own Python", self.show_browser),
                 ("Playground", "step through your own code", self.show_playground),
+                ("Cheat sheets  (F3)", course["cheat_blurb"], self.open_cheat),
             ]
             for i, (title, sub, cmd) in enumerate(items):
-                last_alone = i == len(items) - 1 and i % 2 == 0
                 make_tile(grid, title, sub, f"B{i % 7 + 1}", cmd).grid(
-                    row=i // 2, column=i % 2, columnspan=2 if last_alone else 1, sticky="nsew", padx=6, pady=5)
+                    row=i // 3, column=i % 3, sticky="nsew", padx=6, pady=5)
             foot = ttk.Frame(f)
             foot.pack(fill="x")
             if saved:
                 ttk.Button(foot, text="Forget saved missed questions", command=self.forget_missed).pack(side="right")
-            ttk.Label(foot, text="Tips:  F2 = Dev Mode on the current question   |   A-F = pick an answer   |   "
+            ttk.Label(foot, text="Tips:  F2 = Dev Mode   |   F3 = cheat sheets   |   A-F = pick an answer   |   "
                                  "Enter = submit / next   |   Ctrl +/- = text size",
                       foreground=MUTED).pack(side="left")
+
+        # --- practice by concept (one exam's skills only) ----------------------
+        def show_concepts(self):
+            self.mode = "concepts"
+            self.clear()
+            course = self.course
+            f = self.frame
+            top = ttk.Frame(f)
+            top.pack(fill="x")
+            ttk.Label(top, text=f"Practice by concept  -  {course['name']}", font=F["h1"],
+                      foreground=HEAD).pack(side="left")
+            ttk.Button(top, text="Home", command=self.show_home).pack(side="right")
+            ttk.Button(top, text="Cheat sheets  (F3)", command=self.open_cheat).pack(side="right", padx=8)
+            self.wlabel(f, f"Pick one skill and drill every {course['name']} question that practices it "
+                           f"(bonus questions included). The quiz options on the home screen still apply. "
+                           f"After any quiz, the results screen shows your score for each skill and offers "
+                           f"to drill the weak ones.", fg=MUTED).pack(fill="x", pady=(2, 12))
+            grid = ttk.Frame(f)
+            grid.pack(fill="x")
+            for c in range(3):
+                grid.columnconfigure(c, weight=1, uniform="a")
+            missed = t.progress().missed(course)
+            for i, key in enumerate(course["concepts"]):
+                n = len(t.concept_pool(course, key))
+                again = sum(1 for q in missed if key in q["tags"])
+                sub = f"{n} questions" + (f"  -  {again} on your missed list" if again else "")
+                make_tile(grid, course["concept_short"][key], sub, f"B{i % 7 + 1}",
+                          lambda k=key: self.start_concept(k)).grid(row=i // 3, column=i % 3, sticky="nsew",
+                                                                    padx=6, pady=5)
+
+        def start_concept(self, key):
+            self.start_quiz(t.concept_pool(self.course, key), self.course["concept_short"][key])
+
+        # --- cheat sheets ------------------------------------------------------
+        def open_cheat(self, tab=None, course=None):
+            """Open (or bring forward) the cheat sheets of one exam, optionally on a given tab."""
+            course = course or self.course
+            if course is None:
+                return
+            if self.cheat is not None and self.cheat.winfo_exists():
+                if self.cheat.course is course:
+                    self.cheat.lift()
+                    self.cheat.focus_force()
+                    if tab:
+                        self.cheat.select_tab(tab)
+                    return
+                self.cheat.destroy()
+            self.cheat = CheatSheet(self, course, tab)
 
         def _bonus_sample(self):
             bonus = self.course["bonus"]
@@ -6256,6 +8544,7 @@ if HAVE_TK:
             if self.shuffle_q.get() if shuffle_q is None else shuffle_q:
                 random.shuffle(self.order)
             self.i, self.score, self.answered_count, self.missed = 0, 0, 0, []
+            self.concept_stats = {}
             self.show_question()
 
         def current_q(self):
@@ -6272,7 +8561,7 @@ if HAVE_TK:
                 random.shuffle(choices)
             self.cur_choices = choices
             self.correct_idx = [i for i, c in enumerate(choices) if c in q["answer"]]
-            f = self.frame
+            f = self.scroll_page()  # the feedback after answering can be longer than the window
 
             info = ttk.Frame(f)
             info.pack(fill="x")
@@ -6284,8 +8573,10 @@ if HAVE_TK:
             bar = ttk.Frame(f)  # buttons get their own row so big text never squeezes them
             bar.pack(fill="x", pady=(6, 0))
             ttk.Button(bar, text="Dev Mode  (F2)", style="Accent.TButton", command=self.open_dev).pack(side="right")
-            ttk.Button(bar, text="Home", command=self.confirm_home).pack(side="right", padx=8)
-            self.theme_button(bar).pack(side="right")
+            ttk.Button(bar, text="Cheat sheets  (F3)",
+                       command=lambda: self.open_cheat(t.cheat_tab_for(self.current_q()))).pack(side="right", padx=8)
+            ttk.Button(bar, text="Home", command=self.confirm_home).pack(side="right")
+            self.theme_button(bar).pack(side="right", padx=8)
 
             ttk.Separator(f).pack(fill="x", pady=8)
             self.wlabel(f, q["prompt"], font=F["h2"]).pack(fill="x", pady=(0, 8))
@@ -6310,8 +8601,9 @@ if HAVE_TK:
                 letter = tk.Label(card, text=t.LETTERS[i], font=F["h2"], bg=CARD, width=3, fg=ACCENT)
                 letter.pack(side="left")
                 body = tk.Label(card, text=ch, font=F["code"] if q["code"] else F["ui"], bg=CARD, fg=TEXT,
-                                justify="left", anchor="w", wraplength=800)
+                                justify="left", anchor="w", wraplength=max(300, self.root.winfo_width() - 190))
                 body.pack(side="left", fill="x", expand=True, pady=6)
+                self.card_labels.append(body)
                 for w in (card, letter, body):
                     w.bind("<Button-1>", lambda e, i=i: self.select(i))
                 self.cards.append((card, letter, body))
@@ -6394,24 +8686,32 @@ if HAVE_TK:
                     self.missed.append(q)
                     msg, col = f"Not quite. The answer is {letters}.", BAD
             # remembered between sessions: missed/skipped goes on this exam's list, correct takes it off
-            saved.record(self.course, q, guess is not None and guess in self.correct_idx)
+            correct = guess is not None and guess in self.correct_idx
+            saved.record(self.course, q, correct)
+            t.tally_concepts(self.concept_stats, q, correct)
             self.score_lbl.configure(text=self._score_text())
             self.selected = guess
             self._color_cards()
 
             last = self.i == len(self.order) - 1
-            tk.Label(self.btn_row, text=msg, font=F["h2"], fg=col, bg=BG).pack(side="left", padx=(0, 16))
-            ttk.Button(self.btn_row, text="See results" if last else "Next question  >",
+            tk.Label(self.btn_row, text=msg, font=F["h2"], fg=col, bg=BG, anchor="w").pack(fill="x")
+            row = ttk.Frame(self.btn_row)
+            row.pack(fill="x", pady=(6, 0))
+            ttk.Button(row, text="See results" if last else "Next question  >",
                        style="Accent.TButton", command=self.next_q).pack(side="left")
-            ttk.Button(self.btn_row, text="Step through it in Dev Mode", command=self.open_dev).pack(side="left", padx=8)
+            ttk.Button(row, text="Step through it in Dev Mode", command=self.open_dev).pack(side="left", padx=8)
+            tab = t.cheat_tab_for(q)
+            if tab:
+                ttk.Button(row, text="Open the cheat sheet", command=lambda: self.open_cheat(tab)).pack(side="left")
 
             rf = self.result_holder
+            steps, output, error = [], "", None
             if q["code"]:
                 if q["demo"]:
                     self._show_code("Demo code")
                 events, output, error, note = t.trace_run(q["code"], q["inputs"], live=False)
-                ttk.Label(rf, text="WHEN YOU ACTUALLY RUN " + ("THE DEMO" if q["demo"] else "IT"),
-                          foreground=MUTED, font=F["bold"]).pack(anchor="w", pady=(6, 0))
+                steps = t.build_steps(events, output, error, q["code"])
+                self._section(rf, "WHEN YOU ACTUALLY RUN " + ("THE DEMO" if q["demo"] else "IT"))
                 box, txt = ro_text(rf, min(8, max(2, output.count("\n") + 1 + bool(error))), font=F["code"])
                 txt.tag_configure("err", foreground=BAD)
                 txt.configure(state="normal")
@@ -6420,8 +8720,56 @@ if HAVE_TK:
                     txt.insert("end", f"\n-> crashes with {error}", "err")
                 txt.configure(state="disabled")
                 box.pack(fill="x")
-            ttk.Label(rf, text="WHY", foreground=MUTED, font=F["bold"]).pack(anchor="w", pady=(8, 0))
+
+            self._section(rf, "WHY THE RIGHT ANSWER IS RIGHT")
             self.wlabel(rf, q["why"]).pack(fill="x")
+
+            if guess is not None and not correct:
+                chosen = self.cur_choices[guess]
+                reason = t.diagnose(q, chosen, steps, output, error)
+                self._section(rf, f"WHY YOUR ANSWER ({t.LETTERS[guess]}) ISN'T RIGHT")
+                self.wlabel(rf, "You picked:  " + chosen.replace("\n", "  |  "),
+                            font=F["code"] if q["code"] else F["ui"]).pack(fill="x")
+                self.wlabel(rf, reason or "Compare it with the explanation above, then step through the code in "
+                                          "Dev Mode to see exactly where this option goes wrong."
+                            ).pack(fill="x", pady=(2, 0))
+
+            told = t.narrate(q["code"], steps) if steps else []
+            if told:
+                self._section(rf, "WHAT THE CODE DOES, STEP BY STEP (IN WORDS)")
+                box, txt = ro_text(rf, min(len(told) + 1, 12), font=F["ui"])
+                txt.configure(state="normal")
+                txt.insert("end", "\n".join(f"{n}.  {ln}" for n, ln in enumerate(told, 1)))
+                txt.configure(state="disabled")
+                box.pack(fill="x")
+
+            if q["tags"]:
+                self._section(rf, "SKILLS THIS QUESTION PRACTICES")
+                self.wlabel(rf, "   |   ".join(self.course["concepts"][k] for k in q["tags"])).pack(fill="x")
+
+            others = [(i, ch) for i, ch in enumerate(self.cur_choices) if i not in self.correct_idx and i != guess]
+            reasons = [(i, ch, t.diagnose(q, ch, steps, output, error)) for i, ch in others]
+            reasons = [r for r in reasons if r[2]]
+            if reasons:
+                holder = ttk.Frame(rf)
+                state = {"open": False}
+                btn = ttk.Button(rf, text="Show why the other wrong options are wrong")
+
+                def toggle():
+                    if state["open"]:
+                        holder.pack_forget()
+                        btn.configure(text="Show why the other wrong options are wrong")
+                    else:
+                        if not holder.winfo_children():
+                            for i, ch, why in reasons:
+                                self.wlabel(holder, f"{t.LETTERS[i]})  " + ch.replace("\n", "  |  "),
+                                            font=F["bold"]).pack(fill="x", pady=(6, 0))
+                                self.wlabel(holder, why, fg=MUTED).pack(fill="x")
+                        holder.pack(fill="x", pady=4)
+                        btn.configure(text="Hide the other options")
+                    state["open"] = not state["open"]
+                btn.configure(command=toggle)
+                btn.pack(anchor="w", pady=(12, 0))
 
         def next_q(self):
             if not self.answered:
@@ -6457,9 +8805,27 @@ if HAVE_TK:
             else:
                 note = f"Your {self.course['name']} review list is empty - nothing left to go back to."
             self.wlabel(f, note, fg=MUTED).pack(fill="x")
+            course = self.course
+            weak = t.weak_concepts(course, self.concept_stats)
+            if self.concept_stats:
+                ttk.Label(f, text="BY SKILL  (the red ones are your weak spots)", foreground=MUTED,
+                          font=F["bold"]).pack(anchor="w", pady=(10, 2))
+                grid = ttk.Frame(f)
+                grid.pack(fill="x")
+                for c in range(2):
+                    grid.columnconfigure(c, weight=1, uniform="s")
+                shown = [k for k in course["concepts"] if k in self.concept_stats]
+                half = (len(shown) + 1) // 2
+                for i, key in enumerate(shown):
+                    good, total = self.concept_stats[key]
+                    tk.Label(grid, text=f"{good} / {total}     {course['concept_short'][key]}", font=F["ui"], bg=BG,
+                             anchor="w", fg=GOOD if good == total else (BAD if key in weak else TEXT)
+                             ).grid(row=i % half, column=i // half, sticky="w")
             ttk.Label(f, text="Questions you missed or skipped (double-click or select + Dev Mode to step through):",
                       foreground=MUTED).pack(anchor="w", pady=(10, 4))
-            tree = ttk.Treeview(f, columns=("q", "prompt"), show="headings", height=10)
+            row = ttk.Frame(f)  # packed before the table so the buttons never get squeezed out
+            row.pack(side="bottom", fill="x", pady=(12, 0))
+            tree = ttk.Treeview(f, columns=("q", "prompt"), show="headings", height=5)
             tree.heading("q", text="Question")
             tree.heading("prompt", text="Prompt")
             tree.column("q", width=dpx(tree, 120), stretch=False)
@@ -6473,12 +8839,14 @@ if HAVE_TK:
                 if sel:
                     self.open_dev_for(self.missed[int(sel[0])])
             tree.bind("<Double-1>", dev_selected)
-            row = ttk.Frame(f)
-            row.pack(fill="x", pady=12)
             ttk.Button(row, text="Dev Mode on selected", style="Accent.TButton", command=dev_selected).pack(side="left")
             if self.missed:
                 ttk.Button(row, text="Retry missed questions",
                            command=lambda: self.start_quiz(self.missed[:], "Retry", shuffle_q=True)).pack(side="left", padx=8)
+            if weak:
+                ttk.Button(row, text="Practice my weak skills",
+                           command=lambda: self.start_quiz(t.concept_pool(course, weak), "Weak skills",
+                                                           shuffle_q=True)).pack(side="left")
             ttk.Button(row, text="Home", command=self.show_home).pack(side="right")
 
         # --- dev mode entry points ---------------------------------------------
